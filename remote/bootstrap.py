@@ -854,7 +854,7 @@ def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
 
 
 def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> subprocess.Popen[str]:
-    ctx_size = int(cfg.get("ctx_size", 131072))
+    ctx_size = int(cfg.get("ctx_size", 1048576))
     alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
     avail_ram_gib = 170
     try:
@@ -905,6 +905,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
         "port": backend_port,
         "gpu": 0,
         "sampling": {"temperature": 1, "top_p": 0.95},
+        "reasoning_budget_tokens": 65536,
         "env": env_map,
     }
     server_cfg_path.write_text(json.dumps(xolotl_cfg, indent=2), encoding="utf-8")
@@ -1098,6 +1099,13 @@ PANEL_HTML = """<!doctype html>
         <option value="1500" selected>1.5s 推送</option>
         <option value="3000">3s 推送</option>
         <option value="5000">5s 推送</option>
+      </select>
+      <select id="effortSel" title="测速思考深度">
+        <option value="none">思考: 关闭</option>
+        <option value="low">思考: 低 (50)</option>
+        <option value="medium" selected>思考: 中 (62)</option>
+        <option value="high">思考: 高 (75)</option>
+        <option value="max">思考: 极限 (100)</option>
       </select>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">流式测速</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
@@ -1363,7 +1371,8 @@ async function runQuickTest() {
       body: JSON.stringify({
         model: $("mAlias").textContent,
         messages: [{ role: "user", content: "输出 1 到 20 的平方数，尽量简洁。" }],
-        max_tokens: 160,
+        reasoning_effort: $("effortSel")?.value || "medium",
+        max_tokens: 256,
         stream: true
       })
     });
@@ -1472,7 +1481,10 @@ function applySnapshot(d) {
   const totalExp = 15360;
   const fileExp = Math.max(0, totalExp - vramExp - arenaExp);
   const residentPct = (((vramExp + arenaExp) / totalExp) * 100).toFixed(1);
-  $("cacheAvgTag").textContent = ((eng.ctx || 131072) / 1024).toFixed(0) + "K Ctx";
+  const ctxVal = Number(eng.ctx || 1048576);
+  const ctxLabel = ctxVal >= 1048576 ? (ctxVal / 1048576).toFixed(0) + "M Ctx" : (ctxVal / 1024).toFixed(0) + "K Ctx";
+  $("mSpecBadge").textContent = ctxLabel + " " + (x.kv_mode || "NVFP4 KV") + " · " + (x.engram_info || "103G RAM Engram");
+  $("cacheAvgTag").textContent = ctxLabel;
   $("ctxInfo").textContent = vramExp + " VRAM + " + arenaExp + " RAM";
   $("kvPct").textContent = residentPct + "% 内存驻留";
   $("kvBar").style.width = residentPct + "%";
@@ -1791,9 +1803,18 @@ def rewrite_response_json(path_only, raw_bytes):
                         if MODEL_ALIAS and "id" in item and item["id"] != MODEL_ALIAS:
                             item["id"] = MODEL_ALIAS
                             changed = True
-                        ctx_len = int(item.get("max_model_len") or (item.get("meta") or {}).get("n_ctx") or 131072)
+                        ctx_len = int(item.get("max_model_len") or (item.get("meta") or {}).get("n_ctx") or 1048576)
                         max_out = min(131072, ctx_len)
-                        for fk, fv in (("context_length", ctx_len), ("max_output_tokens", max_out), ("max_completion_tokens", max_out)):
+                        for fk, fv in (
+                            ("context_length", ctx_len),
+                            ("max_model_len", ctx_len),
+                            ("max_output_tokens", max_out),
+                            ("max_completion_tokens", max_out),
+                            ("reasoning", True),
+                            ("supports_reasoning", True),
+                            ("reasoning_supported_efforts", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+                            ("reasoning_effort_range", [0, 100]),
+                        ):
                             if item.get(fk) != fv:
                                 item[fk] = fv
                                 changed = True

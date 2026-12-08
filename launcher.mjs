@@ -64,7 +64,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
 
   merged.accelerator = 'G4';
   if (!merged.variant) merged.variant = 'xolotl-xq-v4-uncensored';
-  if (!merged.ctx_size) merged.ctx_size = 131072;
+  if (!merged.ctx_size) merged.ctx_size = 1048576;
   return merged;
 }
 

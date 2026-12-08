@@ -8,7 +8,7 @@
   "custom_repo": "",
   "custom_quant": "IQ2_XXS",
   "model_alias": "DeepSeek-V4.1-Flash",
-  "ctx_size": 131072,
+  "ctx_size": 1048576,
   "vision": false,
   "full_engram": false,
   "accelerator": "G4",
