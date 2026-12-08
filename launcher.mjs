@@ -51,6 +51,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (flags.vision !== undefined) merged.vision = String(flags.vision) !== 'false' && flags.vision !== false;
   if (flags['full-engram'] !== undefined) merged.full_engram = String(flags['full-engram']) !== 'false' && flags['full-engram'] !== false;
   if (flags['engram-dir']) merged.engram_dir = String(flags['engram-dir']);
+  if (flags['drive-cache-dir']) merged.drive_cache_dir = String(flags['drive-cache-dir']);
   if (flags['arena-gib']) merged.arena_gib = Number(flags['arena-gib']);
   if (flags['fast-mode'] !== undefined) merged.fast_mode = String(flags['fast-mode']) !== 'false' && flags['fast-mode'] !== false;
   if (flags['prompt-batch']) merged.prompt_batch = Number(flags['prompt-batch']);
@@ -69,6 +70,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (!merged.ctx_size) merged.ctx_size = 1048576;
   if (merged.fast_mode === undefined) merged.fast_mode = true;
   if (!merged.prompt_batch) merged.prompt_batch = 16384;
+  if (!merged.drive_cache_dir) merged.drive_cache_dir = '/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache';
   return merged;
 }
 
@@ -196,13 +198,33 @@ async function cmdStop() {
   console.log(`[colab] 已释放实例: ${target.name}`);
 }
 
+async function cmdBackupDrive(flags) {
+  const cfgPath = flags.config ? path.resolve(String(flags.config)) : DEFAULT_CONFIG_PATH;
+  const cfg = mergeConfig(readJsonIfExists(EXAMPLE_CONFIG_PATH, {}), readJsonIfExists(cfgPath, {}), flags);
+  cfg.backup_to_drive = true;
+  const ov = await colabPanel.overview(true);
+  const runtimes = Array.isArray(ov?.runtimes) ? ov.runtimes : [];
+  const rt = runtimes.find((r) => matchRuntimeAccelerator(r, cfg.accelerator) && r.connectionInfo?.url);
+  if (!rt) throw new Error('未找到运行中的 G4 实例，无法执行 Drive 备份');
+  console.log(`[backup] 正在将模型、Engram 与引擎备份至 Google Drive (${cfg.drive_cache_dir})...`);
+  const bootstrapSource = fs.readFileSync(BOOTSTRAP_PATH, 'utf8');
+  const { result } = await executeRemoteBootstrap({
+    conn: rt.connectionInfo,
+    bootstrapSource,
+    configObj: cfg,
+    timeoutMs: 3600_000,
+  });
+  console.log('[backup] 结果:', JSON.stringify(result));
+}
+
 async function main() {
   const { command, positionals, flags } = parseCliArgs(process.argv);
   if (command === 'start') await cmdStart(flags);
+  else if (command === 'backup-drive') await cmdBackupDrive(flags);
   else if (command === 'status') await cmdStatus();
   else if (command === 'chat') await cmdChat(positionals, flags);
   else if (command === 'stop') await cmdStop();
-  else console.log('用法: node launcher.mjs <start|status|chat|stop>');
+  else console.log('用法: node launcher.mjs <start|backup-drive|status|chat|stop>');
 }
 
 const isEntry = process.argv[1] && path.resolve(process.argv[1]) === __filename;

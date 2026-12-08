@@ -22,6 +22,7 @@ LLAMA_ROOT = Path("/opt/llama.cpp")
 XOLOTL_ROOT = Path("/opt/xolotl")
 MODEL_ROOT = Path("/content/fast_deepseek")
 DEFAULT_ENGRAM_DIR = "/content/drive/MyDrive/DeepSeek-V4.1-Flash/engram"
+DEFAULT_DRIVE_CACHE_DIR = "/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache"
 SERVER_LOG = Path("/tmp/ds41_server.log")
 PROXY_SCRIPT = Path("/tmp/colab_ds41_proxy.py")
 PROXY_LOG = Path("/tmp/ds41_proxy.log")
@@ -148,6 +149,45 @@ def write_bootstrap_state(phase: str, detail: str, extra: dict[str, Any] | None 
     tmp = BOOTSTRAP_STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     tmp.replace(BOOTSTRAP_STATE_FILE)
+
+
+def is_drive_mounted() -> bool:
+    return (
+        os.path.ismount("/content/drive")
+        or os.path.ismount("/content/drive/MyDrive")
+        or Path("/content/drive/MyDrive").is_dir()
+    )
+
+
+def get_drive_cache_dir(cfg: dict[str, Any]) -> Path | None:
+    if not is_drive_mounted():
+        return None
+    raw = str(cfg.get("drive_cache_dir") or DEFAULT_DRIVE_CACHE_DIR).strip() or DEFAULT_DRIVE_CACHE_DIR
+    return Path(raw)
+
+
+def fast_copy_file(src: Path, dst: Path, label: str = "") -> bool:
+    if not (src.exists() and src.is_file()):
+        return False
+    src_size = src.stat().st_size
+    if dst.exists() and not dst.is_symlink() and dst.stat().st_size == src_size:
+        return True
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    tag = label or dst.name
+    log(f"Copying {tag} from/to Drive ({src_size / (1024 ** 3):.2f} GiB)...")
+    t0 = time.time()
+    buf_size = 4 * 1024 * 1024
+    with open(src, "rb") as fin, open(tmp, "wb") as fout:
+        while True:
+            chunk = fin.read(buf_size)
+            if not chunk:
+                break
+            fout.write(chunk)
+    tmp.replace(dst)
+    dt = max(0.1, time.time() - t0)
+    log(f"Copied {tag} in {dt:.1f}s ({(src_size / (1024 ** 2)) / dt:.0f} MB/s)")
+    return True
 
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -462,7 +502,7 @@ def patch_xolotl_engram_iq4nl() -> bool:
     return True
 
 
-def install_xolotl() -> Path:
+def install_xolotl(cfg: dict[str, Any] | None = None) -> Path:
     exe = XOLOTL_ROOT / "build-xolotl" / "ds41_generate"
     if exe.exists() and os.access(exe, os.X_OK):
         if patch_xolotl_engram_iq4nl():
@@ -476,6 +516,15 @@ def install_xolotl() -> Path:
         shutil.rmtree(XOLOTL_ROOT, ignore_errors=True)
         log("Cloning Indras-Mirror/Xolotl...")
         subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Indras-Mirror/Xolotl.git", str(XOLOTL_ROOT)], check=True)
+
+    drive_cache = get_drive_cache_dir(cfg or {})
+    if drive_cache is not None:
+        drive_exe = drive_cache / "bin" / "ds41_generate"
+        if drive_exe.exists() and drive_exe.stat().st_size > 1024 * 1024:
+            if fast_copy_file(drive_exe, exe, "cached ds41_generate"):
+                exe.chmod(0o755)
+                log(f"Restored prebuilt Xolotl engine from Drive: {exe}")
+                return exe
 
     patch_xolotl_engram_iq4nl()
 
@@ -614,12 +663,16 @@ def download_xolotl_coder_uncensored(cfg: dict[str, Any], engram_path: Path) -> 
         free_gib = shutil.disk_usage(MODEL_ROOT).free / (1024 ** 3)
         log(f"Disk space after cleanup: {free_gib:.1f} GiB free")
 
+    drive_cache = get_drive_cache_dir(cfg)
+    drive_variant_dir = (drive_cache / "abiray-coder-uncensored-iq2xxs") if drive_cache is not None else None
     dl_entries: list[str] = []
     first_shard = model_dir / spec["shards"][0]
     for fname in spec["shards"]:
         dst = model_dir / fname
         if dst.exists() and dst.stat().st_size > 1024 * 1024:
             log(f"Coder shard ready: {fname} ({dst.stat().st_size / (1024 ** 3):.2f} GiB)")
+            continue
+        if drive_variant_dir is not None and fast_copy_file(drive_variant_dir / fname, dst, fname):
             continue
         url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
         dl_entries.append(f"{url}\n  dir={model_dir}\n  out={fname}\n")
@@ -633,7 +686,12 @@ def download_xolotl_coder_uncensored(cfg: dict[str, Any], engram_path: Path) -> 
         shard6_dst.symlink_to(engram_path)
         log(f"Linked {shard6_dst.name} -> {engram_path}")
 
-    # Reuse tokenizer from xolotl-xq-v4-uncensored if present, else download
+    # Reuse tokenizer from Drive or xolotl-xq-v4-uncensored if present, else download
+    drive_tok = (drive_variant_dir / "tokenizer") if drive_variant_dir is not None else None
+    if drive_tok is not None and drive_tok.exists() and (drive_tok / "vocab.json").exists():
+        for f in drive_tok.iterdir():
+            if f.is_file() and not (tok_dir / f.name).exists():
+                shutil.copy2(f, tok_dir / f.name)
     old_tok = MODEL_ROOT / "xolotl-xq-v4-uncensored" / "tokenizer"
     if old_tok.exists() and (old_tok / "vocab.json").exists():
         for f in old_tok.iterdir():
@@ -652,13 +710,16 @@ def download_xolotl_coder_uncensored(cfg: dict[str, Any], engram_path: Path) -> 
             url = f"https://huggingface.co/{tok_repo}/resolve/main/{rel}"
             dl_entries.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
 
-    # Reuse DSpark sidecar from xolotl-xq-v4-uncensored if present, else download
+    # Reuse DSpark sidecar from Drive or xolotl-xq-v4-uncensored if present, else download
     if cfg.get("dspark", True) and spec.get("dspark_file"):
         dfile = spec["dspark_file"]
         ddst = model_dir / dfile
         old_d = MODEL_ROOT / "xolotl-xq-v4-uncensored" / dfile
+        drive_d = (drive_variant_dir / dfile) if drive_variant_dir is not None else None
         if not (ddst.exists() and ddst.stat().st_size > 1024 * 1024):
-            if old_d.exists() and old_d.stat().st_size > 1024 * 1024:
+            if drive_d is not None and drive_d.exists() and fast_copy_file(drive_d, ddst, dfile):
+                pass
+            elif old_d.exists() and old_d.stat().st_size > 1024 * 1024:
                 shutil.move(str(old_d), str(ddst))
                 log(f"Reused DSpark sidecar: {ddst}")
             else:
@@ -890,6 +951,18 @@ def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
         if engram_file.exists() and engram_file.stat().st_size > 100 * 1024 ** 3:
             log(f"RAM Engram ready: {engram_file} ({engram_file.stat().st_size / (1024 ** 3):.2f} GiB)")
             return engram_file
+
+        drive_cache = get_drive_cache_dir(cfg)
+        drive_candidates = []
+        if drive_cache is not None:
+            drive_candidates.append(drive_cache / "engram" / engram_file.name)
+        cfg_engram = Path(str(cfg.get("engram_dir") or DEFAULT_ENGRAM_DIR).strip() or DEFAULT_ENGRAM_DIR)
+        if is_drive_mounted():
+            drive_candidates.append(cfg_engram / engram_file.name)
+        for cand in drive_candidates:
+            if cand.exists() and cand.stat().st_size > 100 * 1024 ** 3:
+                if fast_copy_file(cand, engram_file, "103 GiB IQ4_NL Engram -> /dev/shm"):
+                    return engram_file
 
         url = "https://huggingface.co/Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF/resolve/main/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
         run_aria2(
@@ -2780,8 +2853,61 @@ def trigger_supervisor_start(port: int, api_key: str) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def backup_to_drive(cfg: dict[str, Any]) -> int:
+    drive_cache = get_drive_cache_dir(cfg)
+    if drive_cache is None:
+        err = "Google Drive 未挂载 (/content/drive/MyDrive 不存在)。请先在 Colab 网页或 colab drivemount 完成挂载后重试。"
+        print(f"{RESULT_PREFIX}{json.dumps({'ok': False, 'error': err}, ensure_ascii=False)}", flush=True)
+        return 1
+
+    variant = str(cfg.get("variant", "abiray-coder-uncensored-iq2xxs")).strip() or "abiray-coder-uncensored-iq2xxs"
+    copied = []
+
+    # 1. Compiled Xolotl binary
+    exe = XOLOTL_ROOT / "build-xolotl" / "ds41_generate"
+    if exe.exists() and exe.is_file():
+        dst_exe = drive_cache / "bin" / "ds41_generate"
+        if fast_copy_file(exe, dst_exe, "ds41_generate"):
+            copied.append(str(dst_exe))
+
+    # 2. 103 GiB RAM Engram
+    shm_engram = Path("/dev/shm/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf")
+    if shm_engram.exists() and shm_engram.stat().st_size > 100 * 1024 ** 3:
+        dst_eng = drive_cache / "engram" / shm_engram.name
+        if fast_copy_file(shm_engram, dst_eng, "103 GiB Engram"):
+            copied.append(str(dst_eng))
+
+    # 3. Model shards + DSpark + Tokenizer (skip symlinks!)
+    model_dir = MODEL_ROOT / variant
+    if model_dir.exists():
+        dst_model_dir = drive_cache / variant
+        for p in sorted(model_dir.iterdir()):
+            if p.is_symlink() or not p.is_file():
+                continue
+            if fast_copy_file(p, dst_model_dir / p.name, p.name):
+                copied.append(str(dst_model_dir / p.name))
+        tok_dir = model_dir / "tokenizer"
+        if tok_dir.exists():
+            for tf in sorted(tok_dir.iterdir()):
+                if tf.is_file():
+                    fast_copy_file(tf, dst_model_dir / "tokenizer" / tf.name, f"tokenizer/{tf.name}")
+
+    res = {
+        "ok": True,
+        "backup_to_drive": True,
+        "drive_cache_dir": str(drive_cache),
+        "variant": variant,
+        "files_synced": len(copied),
+    }
+    print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
+    return 0
+
+
 def main() -> int:
     cfg = load_config()
+    if bool(cfg.get("backup_to_drive", False)):
+        return backup_to_drive(cfg)
+
     kill_existing_processes()
     SUPERVISOR_SPEC_FILE.unlink(missing_ok=True)
     write_bootstrap_state("starting_panel", "正在启动独立 Web 控制面与 Cloudflare 隧道...")
@@ -2802,7 +2928,7 @@ def main() -> int:
 
     if variant in ("xolotl-xq-v4-uncensored", "abiray-coder-uncensored-iq2xxs"):
         write_bootstrap_state("building_xolotl", "正在校验/编译 Xolotl ds41_generate (sm_120)...")
-        install_xolotl()
+        install_xolotl(cfg)
         write_bootstrap_state("preparing_engram", "正在准备 /dev/shm 103 GiB IQ4_NL Engram...")
         engram_dir = ensure_engram_dir(cfg)
         if variant == "abiray-coder-uncensored-iq2xxs":

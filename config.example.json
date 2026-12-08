@@ -2,6 +2,7 @@
   "variant": "abiray-coder-uncensored-iq2xxs",
   "engram_mode": "iq4nl-ram",
   "engram_dir": "/content/drive/MyDrive/DeepSeek-V4.1-Flash/engram",
+  "drive_cache_dir": "/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache",
   "arena_gib": 0,
   "fast_mode": true,
   "prompt_batch": 16384,

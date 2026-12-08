@@ -35,6 +35,7 @@ test('mergeConfig defaults to xolotl-xq-v4-uncensored and locks G4', () => {
   assert.equal(cfg.variant, 'abiray-coder-uncensored-iq2xxs');
   assert.equal(cfg.ctx_size, 1048576);
   assert.equal(cfg.arena_gib, 0);
+  assert.equal(cfg.drive_cache_dir, '/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache');
   assert.equal(cfg.fast_mode, true);
   assert.equal(cfg.prompt_batch, 16384);
   assert.equal(cfg.engram_mode, 'iq4nl-ram');
@@ -71,6 +72,8 @@ test('bootstrap.py configures Xolotl XQ-V4 uncensored, Abiray uncensored, ISTA C
   assert.match(bootPy, /\/api\/panel\/engine\/start/);
   assert.match(bootPy, /V41-XQ-1017-v4\.fast\.list/);
   assert.match(bootPy, /STRATA_SERVE_KEEP_MAX/);
+  assert.match(bootPy, /backup_to_drive/);
+  assert.match(bootPy, /fast_copy_file/);
   assert.match(bootPy, /max_output_tokens/);
 });
 
