@@ -923,6 +923,9 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
 
     log(f"Starting Xolotl serve_ds41 (ctx={ctx_size}, arena_gib={arena_gib}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})...")
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
+    serve_env = os.environ.copy()
+    serve_env["STRATA_ENGINE_STALL_S"] = "0"
+    serve_env["STRATA_STREAM_WRITE_TIMEOUT_S"] = "0"
     proc = subprocess.Popen(
         [
             sys.executable, "-u",
@@ -936,6 +939,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
         stdin=subprocess.DEVNULL,
         stdout=log_f,
         stderr=subprocess.STDOUT,
+        env=serve_env,
         text=True,
         start_new_session=True,
     )
