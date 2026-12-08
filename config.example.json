@@ -5,7 +5,7 @@
   "drive_cache_dir": "/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache",
   "arena_gib": 0,
   "fast_mode": true,
-  "prompt_batch": 16384,
+  "prompt_batch": 4096,
   "dspark": true,
   "prepare_only": false,
   "custom_repo": "",

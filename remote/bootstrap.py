@@ -1090,11 +1090,12 @@ def build_xolotl_supervisor_spec(
 
     if is_coder:
         arena_gib = int(cfg.get("arena_gib", 0) or 0)
+        prompt_batch = min(4096, int(cfg.get("prompt_batch", 4096) or 4096))
     else:
         req_arena = int(cfg.get("arena_gib", 52) or 52)
         max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
         arena_gib = max(32, min(req_arena, max_safe))
-    prompt_batch = int(cfg.get("prompt_batch", 16384) or 16384)
+        prompt_batch = int(cfg.get("prompt_batch", 16384) or 16384)
 
     v4_dir = model_dir / "v4"
     actual_model_path = model_path if model_path is not None else (v4_dir / "V41-XQ-1017-v4.gguf")

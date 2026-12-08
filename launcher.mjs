@@ -69,7 +69,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (!merged.variant) merged.variant = 'abiray-coder-uncensored-iq2xxs';
   if (!merged.ctx_size) merged.ctx_size = 1048576;
   if (merged.fast_mode === undefined) merged.fast_mode = true;
-  if (!merged.prompt_batch) merged.prompt_batch = 16384;
+  if (!merged.prompt_batch) merged.prompt_batch = 4096;
   if (!merged.drive_cache_dir) merged.drive_cache_dir = '/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache';
   return merged;
 }
