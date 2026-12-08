@@ -502,11 +502,44 @@ def patch_xolotl_engram_iq4nl() -> bool:
     return True
 
 
+def patch_xolotl_mmq_iq1m_layout() -> bool:
+    changed = False
+    mmq = XOLOTL_ROOT / "third_party" / "llama.cpp" / "ggml" / "src" / "ggml-cuda" / "mmq.cuh"
+    if mmq.exists():
+        text = mmq.read_text(encoding="utf-8")
+        anchor = "        case GGML_TYPE_IQ2_XXS:\n        case GGML_TYPE_IQ2_XS:\n        case GGML_TYPE_IQ2_S:"
+        if "case GGML_TYPE_IQ1_M:" not in text and anchor in text:
+            mmq.write_text(text.replace(anchor, "        case GGML_TYPE_IQ1_M:\n" + anchor, 1), encoding="utf-8")
+            log("Patched ggml-cuda/mmq.cuh to add GGML_TYPE_IQ1_M layout mapping.")
+            changed = True
+
+    overlay_cmake = XOLOTL_ROOT / "cmake" / "strata_ggml_iq1m_overlay.cmake"
+    if overlay_cmake.exists():
+        ctxt = overlay_cmake.read_text(encoding="utf-8")
+        old_block = (
+            '  _q1_edit(_m BEFORE "        case GGML_TYPE_IQ2_XXS:\\n        case GGML_TYPE_IQ2_XS:\\n        case GGML_TYPE_IQ2_S:\\n"\n'
+            '    "        case GGML_TYPE_IQ1_M:\\n")'
+        )
+        if "_has_iq1m_layout" not in ctxt and old_block in ctxt:
+            new_block = (
+                '  string(FIND "${_m}" "case GGML_TYPE_IQ1_M:" _has_iq1m_layout)\n'
+                '  if(_has_iq1m_layout EQUAL -1)\n'
+                f"  {old_block}\n"
+                "  endif()"
+            )
+            overlay_cmake.write_text(ctxt.replace(old_block, new_block, 1), encoding="utf-8")
+            changed = True
+
+    return changed
+
+
 def install_xolotl(cfg: dict[str, Any] | None = None) -> Path:
     exe = XOLOTL_ROOT / "build-xolotl" / "ds41_generate"
     if exe.exists() and os.access(exe, os.X_OK):
-        if patch_xolotl_engram_iq4nl():
-            log("Rebuilding ds41_generate incrementally after engram patch...")
+        engram_patched = patch_xolotl_engram_iq4nl()
+        mmq_patched = patch_xolotl_mmq_iq1m_layout()
+        if engram_patched or mmq_patched:
+            log("Rebuilding ds41_generate incrementally after source patch...")
             subprocess.run(["ninja", "-C", "build-xolotl", "ds41_generate"], cwd=str(XOLOTL_ROOT), check=True)
         else:
             log(f"Using cached Xolotl engine at {exe}")
@@ -532,6 +565,8 @@ def install_xolotl(cfg: dict[str, Any] | None = None) -> Path:
     if not llama_dir.exists():
         log("Fetching Xolotl llama.cpp dependency...")
         subprocess.run(["bash", "tools/xolotl/fetch-llama.sh"], cwd=str(XOLOTL_ROOT), check=True)
+
+    patch_xolotl_mmq_iq1m_layout()
 
     arch = detect_cuda_arch()
     candidates = [arch] if arch == "89" else [arch, "89"]
