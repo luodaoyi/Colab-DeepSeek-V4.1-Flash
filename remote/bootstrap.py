@@ -32,9 +32,33 @@ CLOUDFLARED_BIN = Path("/usr/local/bin/cloudflared")
 NGROK_BIN = Path("/usr/local/bin/ngrok")
 
 VARIANTS: dict[str, dict[str, Any]] = {
+    "abiray-coder-uncensored-iq2xxs": {
+        "engine": "xolotl",
+        "repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF",
+        "display_model": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF",
+        "model_spec": "192专家剪枝 (7,680总专家) · IQ2_XXS (67.2G 全显存) · 无审查 · 103G 满血Engram",
+        "shards": [
+            "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf",
+        ],
+        "shard6_name": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00006-of-00006.gguf",
+        "dspark_repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+        "dspark_file": "V41-MTP-Vision-1017.Q2_K.gguf",
+        "tokenizer_repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+        "total_experts": 7680,
+        "omit_rank": True,
+        "default_arena_gib": 0,
+        "full_engram_supported": True,
+    },
     "xolotl-xq-v4-uncensored": {
         "engine": "xolotl",
         "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+        "display_model": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+        "model_spec": "384全专家 (15,360总专家) · XQ-V4 (151.8G) · 无审查 · 103G 满血Engram",
+        "total_experts": 15360,
         "parts": [f"v4/V41-XQ-1017-v4.gguf.part-{i:02d}-of-16" for i in range(1, 17)],
         "extra_files": [
             "v4/reassemble.sh",
@@ -568,6 +592,86 @@ def download_xolotl_v4(cfg: dict[str, Any]) -> Path:
     return model_dir
 
 
+def download_xolotl_coder_uncensored(cfg: dict[str, Any], engram_path: Path) -> tuple[Path, Path]:
+    spec = VARIANTS["abiray-coder-uncensored-iq2xxs"]
+    repo = spec["repo"]
+    hf_token = str(cfg.get("hf_token", "")).strip()
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
+    model_dir = MODEL_ROOT / "abiray-coder-uncensored-iq2xxs"
+    tok_dir = model_dir / "tokenizer"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    tok_dir.mkdir(parents=True, exist_ok=True)
+
+    # Free disk space from previous 189 GiB V4/v4-fast weights if needed (keep tokenizer & DSpark)
+    free_gib = shutil.disk_usage(MODEL_ROOT).free / (1024 ** 3)
+    if free_gib < 80.0:
+        old_root = MODEL_ROOT / "xolotl-xq-v4-uncensored"
+        for sub in ("v4", "v4-fast"):
+            p = old_root / sub
+            if p.exists():
+                log(f"Freeing disk space: removing old {p} (free={free_gib:.1f} GiB)...")
+                shutil.rmtree(p, ignore_errors=True)
+        free_gib = shutil.disk_usage(MODEL_ROOT).free / (1024 ** 3)
+        log(f"Disk space after cleanup: {free_gib:.1f} GiB free")
+
+    dl_entries: list[str] = []
+    first_shard = model_dir / spec["shards"][0]
+    for fname in spec["shards"]:
+        dst = model_dir / fname
+        if dst.exists() and dst.stat().st_size > 1024 * 1024:
+            log(f"Coder shard ready: {fname} ({dst.stat().st_size / (1024 ** 3):.2f} GiB)")
+            continue
+        url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+        dl_entries.append(f"{url}\n  dir={model_dir}\n  out={fname}\n")
+
+    # Symlink shard6 to RAM-resident /dev/shm Engram
+    shard6_dst = model_dir / spec["shard6_name"]
+    if shard6_dst.is_symlink() or shard6_dst.exists():
+        if not (shard6_dst.is_symlink() and shard6_dst.resolve() == engram_path.resolve()):
+            shard6_dst.unlink(missing_ok=True)
+    if not shard6_dst.exists():
+        shard6_dst.symlink_to(engram_path)
+        log(f"Linked {shard6_dst.name} -> {engram_path}")
+
+    # Reuse tokenizer from xolotl-xq-v4-uncensored if present, else download
+    old_tok = MODEL_ROOT / "xolotl-xq-v4-uncensored" / "tokenizer"
+    if old_tok.exists() and (old_tok / "vocab.json").exists():
+        for f in old_tok.iterdir():
+            if f.is_file() and not (tok_dir / f.name).exists():
+                shutil.copy2(f, tok_dir / f.name)
+    if not (tok_dir / "vocab.json").exists():
+        tok_repo = spec["tokenizer_repo"]
+        tree = http_get_json(f"https://huggingface.co/api/models/{tok_repo}/tree/main/tokenizer", headers=headers, timeout=30)
+        for item in tree:
+            rel = str(item.get("path", ""))
+            if not rel or item.get("type") != "file":
+                continue
+            dst = model_dir / rel
+            if dst.exists() and dst.stat().st_size > 0:
+                continue
+            url = f"https://huggingface.co/{tok_repo}/resolve/main/{rel}"
+            dl_entries.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
+
+    # Reuse DSpark sidecar from xolotl-xq-v4-uncensored if present, else download
+    if cfg.get("dspark", True) and spec.get("dspark_file"):
+        dfile = spec["dspark_file"]
+        ddst = model_dir / dfile
+        old_d = MODEL_ROOT / "xolotl-xq-v4-uncensored" / dfile
+        if not (ddst.exists() and ddst.stat().st_size > 1024 * 1024):
+            if old_d.exists() and old_d.stat().st_size > 1024 * 1024:
+                shutil.move(str(old_d), str(ddst))
+                log(f"Reused DSpark sidecar: {ddst}")
+            else:
+                url = f"https://huggingface.co/{spec['dspark_repo']}/resolve/main/{dfile}"
+                dl_entries.append(f"{url}\n  dir={model_dir}\n  out={dfile}\n")
+
+    if dl_entries:
+        write_bootstrap_state("downloading_model", f"正在下载 Abiray Uncensored Coder ({len(dl_entries)} 个文件, 67.2 GiB 全显存版)...")
+        run_aria2(dl_entries, hf_token=hf_token, label="Abiray Uncensored GSQ-RCO-Coder (67.2 GiB)")
+
+    return model_dir, first_shard
+
+
 ENGRAM_HTTPFS_SOURCE = r'''#!/usr/bin/env python3
 """Read-only HTTP-Range FUSE filesystem for full 203 GB DeepSeek-V4.1-Flash FP8 Engram tables."""
 
@@ -884,7 +988,16 @@ def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
     return engram_dir
 
 
-def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> dict[str, Any]:
+def build_xolotl_supervisor_spec(
+    cfg: dict[str, Any],
+    model_dir: Path,
+    engram_dir: Path,
+    backend_port: int,
+    variant: str = "xolotl-xq-v4-uncensored",
+    model_path: Path | None = None,
+) -> dict[str, Any]:
+    spec_def = VARIANTS.get(variant, VARIANTS["xolotl-xq-v4-uncensored"])
+    is_coder = variant == "abiray-coder-uncensored-iq2xxs"
     ctx_size = int(cfg.get("ctx_size", 1048576))
     alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
     total_ram_gib = 176.0
@@ -901,12 +1014,17 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
             shm_used_gib = shutil.disk_usage("/dev/shm").used / (1024 ** 3)
     except Exception:
         pass
-    req_arena = int(cfg.get("arena_gib", 52) or 52)
-    max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
-    arena_gib = max(32, min(req_arena, max_safe))
+
+    if is_coder:
+        arena_gib = int(cfg.get("arena_gib", 0) or 0)
+    else:
+        req_arena = int(cfg.get("arena_gib", 52) or 52)
+        max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
+        arena_gib = max(32, min(req_arena, max_safe))
     prompt_batch = int(cfg.get("prompt_batch", 16384) or 16384)
 
     v4_dir = model_dir / "v4"
+    actual_model_path = model_path if model_path is not None else (v4_dir / "V41-XQ-1017-v4.gguf")
     server_cfg_path = Path("/tmp/xolotl_ds41.json")
     env_map: dict[str, str] = {
         "STRATA_NO_SCOPE": "1",
@@ -916,7 +1034,7 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
         "STRATA_ENGRAM_THREADS": "16",
         "STRATA_ENGINE_STALL_S": "0",
         "STRATA_SERVE_STEP_MAX": "768",
-        "STRATA_SERVE_PASS_BIAS": "1",
+        "STRATA_SERVE_PASS_BIAS": "0" if is_coder else "1",
         "STRATA_SERVE_KEEP_CACHE": "1",
         "STRATA_SERVE_KEEP_MAX": "131072",
         "STRATA_PRESTAGE_GIB": "1.5",
@@ -928,7 +1046,7 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
             env_map["STRATA_SERVE_DSPARK"] = str(dspark_path)
 
     shadow_str = ""
-    if bool(cfg.get("fast_mode", True)):
+    if not is_coder and bool(cfg.get("fast_mode", True)):
         fast_dir = model_dir / "v4-fast"
         fast_list_file = fast_dir / "V41-XQ-1017-v4.fast.list"
         if fast_list_file.exists():
@@ -942,24 +1060,26 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
             else:
                 log("Warning: v4-fast list incomplete; starting without shadow")
 
+    engine_args = [
+        "-m", str(actual_model_path),
+        "--backend", "cuda",
+        "--experts", "gpu",
+        "--engram", str(engram_dir),
+        "--ctx", str(ctx_size),
+        "--stop", "1",
+        "--kv-fp4",
+        "--route-bias", "0.0" if is_coder else "0.5",
+        "--route-bias-file", "0.0" if is_coder else "0.3",
+        "--arena-gib", str(arena_gib),
+        "--prompt-batch", str(prompt_batch),
+    ]
+    if not spec_def.get("omit_rank"):
+        engine_args.extend(["--arena-adapt", "--rank", str(v4_dir / "rank-1017-v4.bin")])
+
     xolotl_cfg = {
         "exe": str(XOLOTL_ROOT / "tools" / "v41" / "serve" / "ds41-engine.sh"),
         "cwd": str(XOLOTL_ROOT),
-        "args": [
-            "-m", str(v4_dir / "V41-XQ-1017-v4.gguf"),
-            "--backend", "cuda",
-            "--experts", "gpu",
-            "--engram", str(engram_dir),
-            "--rank", str(v4_dir / "rank-1017-v4.bin"),
-            "--ctx", str(ctx_size),
-            "--stop", "1",
-            "--arena-adapt",
-            "--kv-fp4",
-            "--route-bias", "0.5",
-            "--route-bias-file", "0.3",
-            "--arena-gib", str(arena_gib),
-            "--prompt-batch", str(prompt_batch),
-        ],
+        "args": engine_args,
         "tokenizer": str(model_dir / "tokenizer"),
         "model_name": alias,
         "log": str(SERVER_LOG),
@@ -997,6 +1117,10 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
         "health_path": "/v1/models",
         "kill_patterns": ["ds41_generate", "serve_ds41.py"],
         "meta": {
+            "variant": variant,
+            "repo": spec_def.get("display_model") or spec_def.get("repo", ""),
+            "model_spec": spec_def.get("model_spec", ""),
+            "total_experts": int(spec_def.get("total_experts", 15360)),
             "ctx_size": ctx_size,
             "arena_gib": arena_gib,
             "prompt_batch": prompt_batch,
@@ -1005,7 +1129,7 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
         },
     }
     SUPERVISOR_SPEC_FILE.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    log(f"Supervisor spec written (ctx={ctx_size}, arena_gib={arena_gib}, prompt_batch={prompt_batch}, fast_mode={bool(shadow_str)}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})")
+    log(f"Supervisor spec written (variant={variant}, ctx={ctx_size}, arena_gib={arena_gib}, prompt_batch={prompt_batch}, fast_mode={bool(shadow_str)}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})")
     return spec
 
 
@@ -1032,8 +1156,10 @@ from urllib.parse import parse_qs, urlsplit
 LISTEN_PORT = int(sys.argv[1])
 BACKEND_PORT = int(sys.argv[2])
 API_KEY = os.environ.get("COLAB_DS41_API_KEY", "")
-VARIANT = os.environ.get("COLAB_DS41_VARIANT", "xolotl-xq-v4-uncensored")
+VARIANT = os.environ.get("COLAB_DS41_VARIANT", "abiray-coder-uncensored-iq2xxs")
 MODEL_ALIAS = os.environ.get("COLAB_DS41_MODEL_ALIAS", "DeepSeek-V4.1-Flash")
+MODEL_REPO = os.environ.get("COLAB_DS41_MODEL_REPO", "")
+MODEL_SPEC = os.environ.get("COLAB_DS41_MODEL_SPEC", "")
 SERVER_LOG = Path("/tmp/ds41_server.log")
 BOOTSTRAP_STATE_FILE = Path("/tmp/ds41_bootstrap_state.json")
 SUPERVISOR_SPEC_FILE = Path("/tmp/ds41_supervisor.json")
@@ -1170,11 +1296,13 @@ PANEL_HTML = """<!doctype html>
     <div class="title-row">
       <span id="liveDot" class="dot"></span>
       <h1 id="mAlias">DeepSeek-V4.1-Flash</h1>
+      <span id="mVariantBadge" class="badge">--</span>
       <span id="mEngine" class="badge">Xolotl</span>
-      <span id="mSpecBadge" class="badge purp">131K NVFP4 KV · 103G RAM Engram</span>
+      <span id="mSpecBadge" class="badge purp">1M NVFP4 KV · 103G RAM Engram</span>
       <span id="mStateBadge" class="badge ok">空闲就绪</span>
       <span id="mUptime" class="sub" style="margin:0;">引擎运行 --</span>
       <span id="streamStat" class="sub" style="margin:0;">SSE 连接中</span>
+      <span id="mModelRepo" class="sub" style="margin:0;width:100%;">当前加载模型: --</span>
     </div>
     <div class="controls">
       <select id="themeSel" onchange="setThemeMode(this.value)">
@@ -1221,7 +1349,7 @@ PANEL_HTML = """<!doctype html>
       <div id="lastSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>MoE 15,360 专家三级驻留 &amp; Engram</span><span id="cacheAvgTag" class="acc">--</span></div>
+      <div class="lbl"><span>MoE 专家三级驻留 &amp; Engram</span><span id="cacheAvgTag" class="acc">--</span></div>
       <div class="val-row"><div id="ctxInfo" class="val">--</div><span id="kvPct" class="val-pct">--</span></div>
       <div class="bar"><div id="kvBar" style="width:0%"></div></div>
       <div id="ctxSub" class="sub">--</div>
@@ -1555,7 +1683,11 @@ function applySnapshot(d) {
   $("mAlias").textContent = d.model_alias || eng.model || "DeepSeek-V4.1-Flash";
   $("mEngine").textContent = "Xolotl · " + (eng.mode || "fast routing");
   const specMeta = sup.meta || {};
-  const fastTag = (x.shadow_info && x.shadow_info !== "--") ? ("v4-fast (" + x.shadow_info + ")") : (specMeta.fast_mode ? "v4-fast" : "V4全精度");
+  const loadedRepo = specMeta.repo || d.model_repo || d.variant || "--";
+  const loadedSpec = specMeta.model_spec || d.model_spec || "";
+  if ($("mVariantBadge")) $("mVariantBadge").textContent = specMeta.variant || d.variant || "--";
+  if ($("mModelRepo")) $("mModelRepo").textContent = "当前加载模型: " + loadedRepo + (loadedSpec ? (" · " + loadedSpec) : "");
+  const fastTag = (x.shadow_info && x.shadow_info !== "--") ? ("v4-fast (" + x.shadow_info + ")") : (specMeta.fast_mode ? "v4-fast" : "原精全显存");
   const pbVal = specMeta.prompt_batch || 16384;
   const pbTag = "PB " + (pbVal >= 1024 ? Math.round(pbVal / 1024) + "K" : pbVal);
 
@@ -1650,7 +1782,7 @@ function applySnapshot(d) {
 
   const vramExp = eng.experts_vram || x.vram_experts || 0;
   const arenaExp = eng.arena_experts || 0;
-  const totalExp = 15360;
+  const totalExp = Number(specMeta.total_experts || 15360);
   const fileExp = Math.max(0, totalExp - vramExp - arenaExp);
   const residentPct = (((vramExp + arenaExp) / totalExp) * 100).toFixed(1);
   const ctxVal = Number(eng.ctx || specMeta.ctx_size || 1048576);
@@ -1736,6 +1868,7 @@ function applySnapshot(d) {
 
   $("pipeHealth").textContent = (d.status?.loaded ? "已加载" : "就绪") + " · 并发 " + (d.status?.concurrency?.serving ?? 1);
   $("latBody").innerHTML = [
+    ["当前加载模型", specMeta.variant || d.variant || "--", loadedRepo],
     ["会话 KV 缓存", (cc.enabled ? "已开启" : "关闭") + " (" + (cc.slots || 64) + "槽)", "已用 " + ((cc.bytes || 0) / (1024*1024)).toFixed(0) + " / " + (cc.budget_mib || 8192) + " MiB"],
     ["前缀 / 会话复用", (cc.requests_reused || 0) + " 次", "累计复用 " + (cc.reused_tokens || 0) + " tok"],
     ["Park / Restore", (cc.parks || 0) + " / " + (cc.restores || 0), "驱逐 " + (cc.evictions || 0)],
@@ -2154,7 +2287,9 @@ class EngineSupervisor:
         else:
             stages.append({"id": "init", "label": "2. 引擎与 v4-fast", "status": "pending", "pct": 0, "detail": "等待启动"})
         # 3. arena
-        if has_arena_done or has_loaded or state == "running":
+        if (self.meta or {}).get("arena_gib") == 0:
+            stages.append({"id": "arena", "label": "3. DDR5 Arena", "status": "done", "pct": 100, "detail": "跳过 (全显存 0 Arena 模式)"})
+        elif has_arena_done or has_loaded or state == "running":
             stages.append({"id": "arena", "label": "3. DDR5 Arena", "status": "done", "pct": 100, "detail": "52 GiB 内存池已锁定"})
         elif has_arena_start:
             apct = int(min(95, max(10, ((ram_used - 105.0) / 52.0) * 100))) if ram_used > 105 else 20
@@ -2273,6 +2408,8 @@ def collect_snapshot():
         "ok": True,
         "variant": VARIANT,
         "model_alias": MODEL_ALIAS,
+        "model_repo": (sup.get("meta") or {}).get("repo") or MODEL_REPO or VARIANT,
+        "model_spec": (sup.get("meta") or {}).get("model_spec") or MODEL_SPEC,
         "engine_uptime_sec": engine_uptime,
         "supervisor": sup,
         "bootstrap": boot,
@@ -2546,7 +2683,15 @@ if __name__ == "__main__":
 '''
 
 
-def start_proxy(port: int, backend_port: int, api_key: str, variant: str, model_alias: str) -> subprocess.Popen[str]:
+def start_proxy(
+    port: int,
+    backend_port: int,
+    api_key: str,
+    variant: str,
+    model_alias: str,
+    model_repo: str = "",
+    model_spec: str = "",
+) -> subprocess.Popen[str]:
     PROXY_SCRIPT.write_text(PROXY_SOURCE, encoding="utf-8")
     PROXY_SCRIPT.chmod(0o755)
     log_f = open(PROXY_LOG, "w", encoding="utf-8")
@@ -2554,6 +2699,8 @@ def start_proxy(port: int, backend_port: int, api_key: str, variant: str, model_
     env["COLAB_DS41_API_KEY"] = api_key
     env["COLAB_DS41_VARIANT"] = variant
     env["COLAB_DS41_MODEL_ALIAS"] = model_alias
+    env["COLAB_DS41_MODEL_REPO"] = model_repo
+    env["COLAB_DS41_MODEL_SPEC"] = model_spec
     proc = subprocess.Popen(
         [sys.executable, "-u", str(PROXY_SCRIPT), str(port), str(backend_port)],
         stdin=subprocess.DEVNULL,
@@ -2636,35 +2783,55 @@ def main() -> int:
     gpu_info, cuda_ver = detect_gpu_and_cuda()
     log(f"GPU: {gpu_info} | CUDA: {cuda_ver}")
 
-    variant = str(cfg.get("variant", "xolotl-xq-v4-uncensored")).strip() or "xolotl-xq-v4-uncensored"
+    variant = str(cfg.get("variant", "abiray-coder-uncensored-iq2xxs")).strip() or "abiray-coder-uncensored-iq2xxs"
     model_alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
+    spec_def = VARIANTS.get(variant, {})
+    model_repo = str(spec_def.get("display_model") or spec_def.get("repo") or cfg.get("custom_repo") or variant)
+    model_spec = str(spec_def.get("model_spec") or "")
     port = int(cfg.get("port", 8000))
     backend_port = port + 1
 
-    start_proxy(port, backend_port, cfg["api_key"], variant, model_alias)
+    start_proxy(port, backend_port, cfg["api_key"], variant, model_alias, model_repo, model_spec)
     public_url = start_tunnel(cfg)
     log(f"Control Plane & Web Panel LIVE: {public_url}")
 
-    if variant == "xolotl-xq-v4-uncensored":
+    if variant in ("xolotl-xq-v4-uncensored", "abiray-coder-uncensored-iq2xxs"):
         write_bootstrap_state("building_xolotl", "正在校验/编译 Xolotl ds41_generate (sm_120)...")
         install_xolotl()
-        write_bootstrap_state("downloading_model", "正在校验/下载 V4 模型与 Tokenizer...")
-        model_dir = download_xolotl_v4(cfg)
-        if bool(cfg.get("prepare_only", False)):
-            res = {
-                "ok": True,
-                "prepared": True,
-                "variant": variant,
-                "model_alias": model_alias,
-                "model_dir": str(model_dir),
-                "public_url": public_url,
-                "gpu_info": gpu_info,
-            }
-            print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
-            return 0
         write_bootstrap_state("preparing_engram", "正在准备 /dev/shm 103 GiB IQ4_NL Engram...")
         engram_dir = ensure_engram_dir(cfg)
-        build_xolotl_supervisor_spec(cfg, model_dir, engram_dir, backend_port)
+        if variant == "abiray-coder-uncensored-iq2xxs":
+            write_bootstrap_state("downloading_model", "正在校验/下载 Abiray Uncensored Coder (67.2 GiB 全显存版)...")
+            model_dir, first_shard = download_xolotl_coder_uncensored(cfg, engram_dir)
+            if bool(cfg.get("prepare_only", False)):
+                res = {
+                    "ok": True,
+                    "prepared": True,
+                    "variant": variant,
+                    "model_alias": model_alias,
+                    "model_dir": str(model_dir),
+                    "public_url": public_url,
+                    "gpu_info": gpu_info,
+                }
+                print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
+                return 0
+            build_xolotl_supervisor_spec(cfg, model_dir, engram_dir, backend_port, variant=variant, model_path=first_shard)
+        else:
+            write_bootstrap_state("downloading_model", "正在校验/下载 V4 模型与 Tokenizer...")
+            model_dir = download_xolotl_v4(cfg)
+            if bool(cfg.get("prepare_only", False)):
+                res = {
+                    "ok": True,
+                    "prepared": True,
+                    "variant": variant,
+                    "model_alias": model_alias,
+                    "model_dir": str(model_dir),
+                    "public_url": public_url,
+                    "gpu_info": gpu_info,
+                }
+                print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
+                return 0
+            build_xolotl_supervisor_spec(cfg, model_dir, engram_dir, backend_port, variant=variant)
     else:
         write_bootstrap_state("downloading_model", f"正在校验/下载 {variant}...")
         llama_bin, lib_dir = install_llama_cpp(cuda_ver)
