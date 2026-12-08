@@ -944,7 +944,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
 
 
 PROXY_SOURCE = r'''#!/usr/bin/env python3
-"""Authenticated proxy + rich SSE telemetry dashboard for DeepSeek-V4.1-Flash on Colab G4."""
+"""Authenticated proxy + native DeepSeek-V4.1-Flash / Xolotl SSE telemetry dashboard."""
 
 import hashlib
 import hmac
@@ -955,9 +955,7 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -968,7 +966,6 @@ API_KEY = os.environ.get("COLAB_DS41_API_KEY", "")
 VARIANT = os.environ.get("COLAB_DS41_VARIANT", "xolotl-xq-v4-uncensored")
 MODEL_ALIAS = os.environ.get("COLAB_DS41_MODEL_ALIAS", "DeepSeek-V4.1-Flash")
 SERVER_LOG = Path("/tmp/ds41_server.log")
-START_TS = time.time()
 COOKIE_NAME = "colab_ds41_auth"
 SESSION_TOKEN = (
     hmac.new(API_KEY.encode("utf-8"), b"colab-ds41-session", hashlib.sha256).hexdigest()
@@ -980,20 +977,12 @@ HOP_HEADERS = {
     "te", "trailers", "transfer-encoding", "upgrade", "host",
 }
 
-STATE_LOCK = threading.Lock()
-REQ_SEQ = 0
-ACTIVE_REQUESTS = {}
-RECENT_REQUESTS = deque(maxlen=50)
-HISTORY_SERIES = deque(maxlen=60)
-LAST_SAMPLE_TS = 0.0
-LAST_DECODE_TPS = 0.0
-
 PANEL_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DeepSeek-V4.1-Flash 实时推理监控台</title>
+<title>DeepSeek-V4.1-Flash · Xolotl 原生监控台</title>
 <style>
   :root, :root[data-theme="dark"] {
     --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047; --grid:#1e293b;
@@ -1065,10 +1054,10 @@ PANEL_HTML = """<!doctype html>
   .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .acc { color:var(--acc); }
   .hide { display:none !important; }
   .tier-row { display:flex; align-items:center; gap:8px; margin:7px 0; font-size:12px; }
-  .tier-lbl { width:92px; color:var(--mut); }
+  .tier-lbl { width:98px; color:var(--mut); }
   .tier-track { flex:1; height:8px; background:var(--bar-bg); border-radius:4px; overflow:hidden; }
   .tier-fill { height:100%; border-radius:4px; }
-  .tier-val { width:110px; text-align:right; font-weight:600; }
+  .tier-val { width:126px; text-align:right; font-weight:600; }
 </style>
 </head>
 <body>
@@ -1081,8 +1070,8 @@ PANEL_HTML = """<!doctype html>
       <option value="dark">暗色</option>
     </select>
   </div>
-  <div class="sub">输入你的 API Key 以查看 G4 实时 GPU、专家分层缓存、DSpark 投机加速与请求明细。</div>
-  <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
+  <div class="sub">输入 API Key 查看 G4 实时 GPU、PCIe Gen5、15,360 MoE 专家驻留、Pass 拆解与原生请求记录。</div>
+  <input id="tokInput" type="password" placeholder="sk-ds41-..." onkeydown="if(event.key==='Enter')doLogin()">
   <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">进入监控台</button>
   <div id="loginErr" class="sub err" style="margin-top:8px;"></div>
 </div>
@@ -1092,10 +1081,10 @@ PANEL_HTML = """<!doctype html>
     <div class="title-row">
       <span id="liveDot" class="dot"></span>
       <h1 id="mAlias">DeepSeek-V4.1-Flash</h1>
-      <span id="mEngine" class="badge">Xolotl/Strata</span>
-      <span id="mSpecBadge" class="badge purp">KV NVFP4 · DSpark MTP</span>
-      <span id="mConc" class="badge ok">0 活跃请求</span>
-      <span id="mUptime" class="sub" style="margin:0;">运行 --</span>
+      <span id="mEngine" class="badge">Xolotl</span>
+      <span id="mSpecBadge" class="badge purp">131K NVFP4 KV · 103G RAM Engram</span>
+      <span id="mStateBadge" class="badge ok">空闲就绪</span>
+      <span id="mUptime" class="sub" style="margin:0;">引擎运行 --</span>
       <span id="streamStat" class="sub" style="margin:0;">SSE 连接中</span>
     </div>
     <div class="controls">
@@ -1120,25 +1109,25 @@ PANEL_HTML = """<!doctype html>
 
   <div class="grid4">
     <div class="card">
-      <div class="lbl"><span>GPU 显存与算力负载</span><span id="gpuTemp" class="acc">--</span></div>
+      <div class="lbl"><span>GPU 显存与 PCIe Gen5 总线</span><span id="gpuTemp" class="acc">--</span></div>
       <div class="val-row"><div id="gpuMem" class="val">--</div><span id="gpuPct" class="val-pct">--</span></div>
       <div class="bar"><div id="gpuBar" style="width:0%"></div></div>
       <div id="gpuSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>最新 Decode &amp; 引擎吞吐</span><span id="peakTag" class="ok">--</span></div>
+      <div class="lbl"><span>Decode 吞吐与 DSpark 投机解码</span><span id="peakTag" class="ok">--</span></div>
       <div class="val-row"><div id="lastSpeed" class="val ok">--</div><span id="decPct" class="val-pct">--</span></div>
       <div class="bar"><div id="decBar" style="width:0%"></div></div>
       <div id="lastSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>专家驻留 &amp; Engram / KV 池</span><span id="cacheAvgTag" class="acc">--</span></div>
+      <div class="lbl"><span>MoE 15,360 专家三级驻留 &amp; Engram</span><span id="cacheAvgTag" class="acc">--</span></div>
       <div class="val-row"><div id="ctxInfo" class="val">--</div><span id="kvPct" class="val-pct">--</span></div>
       <div class="bar"><div id="kvBar" style="width:0%"></div></div>
       <div id="ctxSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>宿主机 DDR5 / /dev/shm / 磁盘</span><span id="cpuTag">--</span></div>
+      <div class="lbl"><span>宿主机 DDR5 / /dev/shm / NVMe IO</span><span id="cpuTag">--</span></div>
       <div class="val-row"><div id="ramInfo" class="val">--</div><span id="ramPct" class="val-pct">--</span></div>
       <div class="bar"><div id="ramBar" style="width:0%"></div></div>
       <div id="hostSub" class="sub">--</div>
@@ -1148,11 +1137,11 @@ PANEL_HTML = """<!doctype html>
   <div class="kpi-wrap">
     <div class="kpi-table">
       <div class="kpi-cell"><div class="k">累计完成请求</div><div id="sReqs" class="v">--</div><div id="dReqs" class="d">--</div></div>
-      <div class="kpi-cell"><div class="k">VRAM 专家直击率</div><div id="sCacheHit" class="v acc">--</div><div id="dCacheHit" class="d">--</div></div>
-      <div class="kpi-cell"><div class="k">引擎均 Decode 吞吐</div><div id="sAvgDec" class="v ok">--</div><div id="dAvgDec" class="d">--</div></div>
-      <div class="kpi-cell"><div class="k">首字延迟 TTFT 均值</div><div id="sAvgTtft" class="v acc">--</div><div id="dAvgTtft" class="d">--</div></div>
-      <div class="kpi-cell"><div class="k">端到端耗时 P50</div><div id="sDurPct" class="v">--</div><div id="dDurPct" class="d">--</div></div>
-      <div class="kpi-cell"><div class="k">DSpark MTP 接受</div><div id="sAvgDf" class="v">--</div><div id="dAvgDf" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">最近专家缓存命中</div><div id="sCacheHit" class="v acc">--</div><div id="dCacheHit" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">平均 / 峰值 Decode</div><div id="sAvgDec" class="v ok">--</div><div id="dAvgDec" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">首字延迟 (TTFT) 均值</div><div id="sAvgTtft" class="v acc">--</div><div id="dAvgTtft" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">DSpark 投机接受</div><div id="sAvgDf" class="v">--</div><div id="dAvgDf" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">会话 KV 缓存池</div><div id="sConvCache" class="v">--</div><div id="dConvCache" class="d">--</div></div>
       <div class="kpi-cell"><div class="k">累计输入 Tokens</div><div id="sTotIn" class="v">--</div><div id="dTotIn" class="d">--</div></div>
       <div class="kpi-cell"><div class="k">累计生成 Tokens</div><div id="sTotOut" class="v ok">--</div><div id="dTotOut" class="d">--</div></div>
     </div>
@@ -1160,42 +1149,43 @@ PANEL_HTML = """<!doctype html>
 
   <div class="grid2">
     <div class="card">
-      <div class="lbl"><span>实时 Decode 吞吐趋势 (tok/s)</span><span id="tpPeak" class="ok">--</span></div>
+      <div class="lbl"><span>Xolotl 实时 Decode 吞吐趋势 (tok/s · 60样本)</span><span id="tpPeak" class="ok">--</span></div>
       <svg id="tpChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
     <div class="card">
-      <div class="lbl"><span>GPU 功耗 (W) &amp; 算力利用率趋势</span><span id="pwrPeak" class="warn">--</span></div>
+      <div class="lbl"><span>GPU 功耗 (W) &amp; PCIe RX 实时趋势 (60样本)</span><span id="pwrPeak" class="warn">--</span></div>
       <svg id="pwrChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
   </div>
 
   <div class="grid3">
     <div class="card">
-      <div class="lbl"><span>延迟分位与引擎状态</span><span id="pipeHealth" class="ok">--</span></div>
+      <div class="lbl"><span>MoE 专家驻留 &amp; 最近一次路由命中</span><span id="batchTot" class="acc">--</span></div>
+      <div id="residencyBox" class="sub" style="margin-top:2px;">--</div>
+      <div id="batchBox" class="sub" style="margin-top:8px;">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>Xolotl Pass 耗时拆解 (最近推理)</span><span id="specTag" class="acc">--</span></div>
       <table>
-        <thead><tr><th>指标</th><th>均值</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
+        <thead><tr><th>阶段</th><th>耗时</th><th>说明 / 占比</th></tr></thead>
+        <tbody id="kernelBody"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>会话 KV 缓存池与引擎特性</span><span id="pipeHealth" class="ok">--</span></div>
+      <table>
+        <thead><tr><th>指标 / 组件</th><th>当前状态</th><th>详情</th></tr></thead>
         <tbody id="latBody"></tbody>
       </table>
       <div id="pipePills" class="pill-row"></div>
     </div>
-    <div class="card">
-      <div class="lbl"><span>MoE 专家分层路由命中分布</span><span id="batchTot" class="acc">--</span></div>
-      <div id="batchBox" class="sub" style="margin-top:4px;">--</div>
-    </div>
-    <div class="card">
-      <div class="lbl"><span>Xolotl Pass 耗时与内核拆解</span><span id="specTag" class="acc">--</span></div>
-      <table>
-        <thead><tr><th>阶段</th><th>耗时 / 指标</th><th>占比 / 详情</th></tr></thead>
-        <tbody id="kernelBody"></tbody>
-      </table>
-    </div>
   </div>
 
   <div class="card" style="margin-bottom:12px;">
-    <div class="lbl"><span>最近 50 条请求性能明细</span><span id="testRes" class="acc"></span></div>
+    <div class="lbl"><span>Xolotl 原生请求性能明细</span><span id="testRes" class="acc"></span></div>
     <div class="scroll">
       <table>
-        <thead><tr><th>#</th><th>时间</th><th>协议</th><th>状态</th><th>Prompt</th><th>Output</th><th>TTFT</th><th>Total</th><th>Decode</th></tr></thead>
+        <thead><tr><th>ID</th><th>时间</th><th>结束</th><th>Prompt (复用)</th><th>Output</th><th>首字</th><th>总耗时</th><th>Decode</th><th>专家命中率</th><th>File Blobs</th></tr></thead>
         <tbody id="reqBody"></tbody>
       </table>
     </div>
@@ -1204,8 +1194,8 @@ PANEL_HTML = """<!doctype html>
   <div class="card">
     <div class="tabs">
       <button id="tabLog" class="tab on" onclick="switchTab('log')">实时引擎日志 (150行)</button>
-      <button id="tabCfg" class="tab" onclick="switchTab('cfg')">引擎配置与接入信息</button>
-      <input id="logFilter" type="text" placeholder="关键词过滤日志 (如 serve / DSpark / blocked)" oninput="renderBottom()" style="margin-left:auto;min-width:250px;">
+      <button id="tabProm" class="tab" onclick="switchTab('metrics')">Xolotl 原生 /metrics 快照</button>
+      <input id="logFilter" type="text" placeholder="关键词过滤 (如 serve / DSpark / arena / blocked)" oninput="renderBottom()" style="margin-left:auto;min-width:250px;">
     </div>
     <pre id="logBox"></pre>
   </div>
@@ -1222,8 +1212,8 @@ function applyTheme(mode) {
   if ($("themeSel")) $("themeSel").value = mode;
   if ($("loginThemeSel")) $("loginThemeSel").value = mode;
   if (lastData) {
-    drawLineChart("tpChart", lastData.series, "decode_tps", "#38bdf8", 30);
-    drawLineChart("pwrChart", lastData.series, "power_w", "#fbbf24", 120);
+    drawLineChart("tpChart", lastData.native?.history?.tok_s || [], "#38bdf8", 30);
+    drawLineChart("pwrChart", lastData.native?.history?.gpu_power || [], "#fbbf24", 120);
   }
 }
 
@@ -1247,8 +1237,14 @@ themeMedia.addEventListener("change", () => {
 
 function fmtUptime(sec) {
   if (sec == null) return "--";
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
   return (h ? h + "h " : "") + m + "m " + s + "s";
+}
+
+function fmtTime(ts) {
+  if (!ts) return "--";
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
 }
 
 function stopStream() {
@@ -1314,27 +1310,29 @@ function togglePause() {
 function switchTab(t) {
   activeTab = t;
   $("tabLog").classList.toggle("on", t === "log");
-  $("tabCfg").classList.toggle("on", t === "cfg");
+  $("tabProm").classList.toggle("on", t === "metrics");
   renderBottom();
 }
 
 function renderBottom() {
   if (!lastData) return;
   const q = ($("logFilter").value || "").trim().toLowerCase();
-  const src = activeTab === "log" ? (lastData.logs || []) : (lastData.config_lines || []);
+  const src = activeTab === "log"
+    ? (lastData.logs || [])
+    : JSON.stringify(lastData.native_summary || {}, null, 2).split("\\n");
   const filtered = q ? src.filter(l => l.toLowerCase().includes(q)) : src;
   const box = $("logBox");
   box.textContent = filtered.join("\\n");
   if (activeTab === "log" && !q) box.scrollTop = box.scrollHeight;
 }
 
-function drawLineChart(svgId, series, key, color, maxFloor) {
+function drawLineChart(svgId, arr, color, maxFloor) {
   const svg = $(svgId);
-  if (!series || series.length === 0) { svg.innerHTML = ""; return 0; }
+  if (!arr || arr.length === 0) { svg.innerHTML = ""; return 0; }
   const cs = getComputedStyle(document.documentElement);
   const gridCol = (cs.getPropertyValue("--grid") || "#1e293b").trim();
   const mutCol = (cs.getPropertyValue("--mut") || "#64748b").trim();
-  const vals = series.map(s => Number(s[key] || 0));
+  const vals = arr.map(v => Number(v || 0));
   const maxV = Math.max(maxFloor, ...vals);
   const w = 640, h = 140, padL = 42, padR = 10, padT = 10, padB = 18;
   const grid = [0, 0.5, 1].map(f => {
@@ -1421,22 +1419,30 @@ async function refresh() {
 function applySnapshot(d) {
   lastData = d;
   const x = d.xolotl || {};
-  const sm = d.summary || {};
-  const lt = d.latency || {};
-  const active = d.active_requests || [];
-  const reqs = d.recent_requests || [];
+  const nat = d.native || {};
+  const eng = nat.engine || {};
+  const live = nat.live || {};
+  const tot = nat.totals || {};
+  const hw = nat.hardware || {};
+  const cc = nat.conversation_cache || {};
+  const reqs = nat.requests || [];
+  const hist = nat.history || {};
 
-  $("mAlias").textContent = d.model_alias || "DeepSeek-V4.1-Flash";
-  $("mEngine").textContent = "Xolotl / Strata (" + (d.variant || "xq-v4") + ")";
-  $("mSpecBadge").textContent = (x.kv_mode || "KV NVFP4") + " · DSpark " + (x.dspark_tok_pass ? x.dspark_tok_pass + " tok/pass" : "MTP");
-  $("mConc").textContent = active.length + " 活跃请求";
-  $("mUptime").textContent = "运行 " + fmtUptime(d.uptime_sec);
+  $("mAlias").textContent = d.model_alias || eng.model || "DeepSeek-V4.1-Flash";
+  $("mEngine").textContent = "Xolotl · " + (eng.mode || "fast routing");
+  $("mSpecBadge").textContent = (x.kv_mode || "KV NVFP4") + " · " + (x.engram_info || "103G RAM Engram");
+  const isBusy = live.state && live.state !== "idle";
+  $("mStateBadge").textContent = isBusy ? ("推理中 (" + (live.phase || live.state) + ")") : "空闲就绪";
+  $("mUptime").textContent = "引擎运行 " + fmtUptime(d.engine_uptime_sec ?? d.uptime_sec);
 
-  if (active.length > 0) {
+  if (isBusy) {
     $("activeBar").classList.remove("hide");
-    $("activeBar").innerHTML = "<strong>进行中请求:</strong> " + active.map(a =>
-      '<span class="pill">#' + a.id + ' · ' + a.protocol + ' · 已耗时 ' + a.elapsed_s + 's</span>'
-    ).join(" ");
+    $("activeBar").innerHTML = "<strong>实时生成中:</strong> " +
+      '<span class="pill">阶段: ' + (live.phase || live.state) + '</span>' +
+      '<span class="pill">Prompt: ' + (live.prompt_read || 0) + '/' + (live.prompt_total || 0) + '</span>' +
+      '<span class="pill">已生成: ' + (live.generated || 0) + '/' + (live.max_tokens || 0) + ' tok</span>' +
+      '<span class="pill">实时速度: ' + (live.tok_s || 0).toFixed(1) + ' tok/s</span>' +
+      '<span class="pill">已耗时: ' + (live.elapsed_s || 0).toFixed(1) + 's</span>';
   } else {
     $("activeBar").classList.add("hide");
   }
@@ -1447,81 +1453,89 @@ function applySnapshot(d) {
     $("gpuPct").textContent = pct + "%";
     $("gpuBar").style.width = pct + "%";
     $("gpuTemp").textContent = d.gpu.temp_c + "°C · " + d.gpu.power_w + "/" + d.gpu.power_limit_w + "W";
-    $("gpuSub").textContent = d.gpu.name + " · GPU " + d.gpu.util_gpu + "% · MemBW " + d.gpu.util_mem + "% · SM " + d.gpu.clock_mhz + "MHz";
+    const pcie = hw.gpu_pcie_gen ? ("PCIe Gen" + hw.gpu_pcie_gen + " x" + hw.gpu_pcie_width + " RX " + (hw.gpu_pcie_rx_mb || 0).toFixed(1) + " / TX " + (hw.gpu_pcie_tx_mb || 0).toFixed(1) + " MB/s") : ("SM " + d.gpu.clock_mhz + "MHz");
+    $("gpuSub").textContent = d.gpu.name + " · GPU " + d.gpu.util_gpu + "% · MemBW " + d.gpu.util_mem + "% · " + pcie;
   }
 
-  const lastTps = Number(x.last_decode_tps || sm.avg_decode_tps || 0);
-  const peakTps = Number(sm.peak_decode_tps || lastTps || 0);
+  const reqDecs = reqs.map(r => Number(r.decode_tok_s || 0)).filter(v => v > 0);
+  const lastTps = Number(live.tok_s || x.last_decode_tps || (reqDecs[0] || 0));
+  const peakTps = Math.max(lastTps, ...(reqDecs.length ? reqDecs : [0]), ...(x.dec_samples?.length ? x.dec_samples : [0]));
   $("peakTag").textContent = "峰值 " + peakTps.toFixed(1) + " tok/s";
   $("lastSpeed").textContent = lastTps > 0 ? lastTps.toFixed(2) + " tok/s" : "--";
-  const decPct = Math.min(100, (lastTps / 45) * 100).toFixed(0);
-  $("decPct").textContent = lastTps > 0 ? decPct + "% (45基准)" : "--";
+  const decPct = Math.min(100, (lastTps / 50) * 100).toFixed(0);
+  $("decPct").textContent = lastTps > 0 ? decPct + "% (50基准)" : "--";
   $("decBar").style.width = decPct + "%";
-  $("lastSub").textContent = "DSpark " + (x.dspark_passes || 0) + " passes · " + (x.dspark_tok_pass || "--") + " tok/pass · lookup " + (x.lookup_info || "--");
+  $("lastSub").textContent = "DSpark: " + (x.dspark_passes || 0) + " passes · " + (x.dspark_tok_pass ?? "--") + " tok/pass (均 " + (x.dspark_all_avg ?? "--") + ") · Lookup " + (x.lookup_info || "--");
 
-  const vramExp = x.vram_experts || 7181;
+  const vramExp = eng.experts_vram || x.vram_experts || 0;
+  const arenaExp = eng.arena_experts || 0;
   const totalExp = 15360;
-  const expPct = ((vramExp / totalExp) * 100).toFixed(1);
-  $("cacheAvgTag").textContent = "131K NVFP4 KV";
-  $("ctxInfo").textContent = vramExp + " / " + totalExp + " 专家";
-  $("kvPct").textContent = expPct + "% VRAM";
-  $("kvBar").style.width = expPct + "%";
-  $("ctxSub").textContent = "Engram: " + (x.engram_info || "103G IQ4_NL (/dev/shm)") + " · " + (x.kv_mode || "NVFP4+MXFP4");
+  const fileExp = Math.max(0, totalExp - vramExp - arenaExp);
+  const residentPct = (((vramExp + arenaExp) / totalExp) * 100).toFixed(1);
+  $("cacheAvgTag").textContent = ((eng.ctx || 131072) / 1024).toFixed(0) + "K Ctx";
+  $("ctxInfo").textContent = vramExp + " VRAM + " + arenaExp + " RAM";
+  $("kvPct").textContent = residentPct + "% 内存驻留";
+  $("kvBar").style.width = residentPct + "%";
+  $("ctxSub").textContent = "NVMe 冷专家: " + fileExp + " · Engram: " + (x.engram_info || "103G IQ4_NL (/dev/shm)");
 
   if (d.host) {
     const rp = ((d.host.used_gib / d.host.total_gib) * 100).toFixed(1);
     $("ramInfo").textContent = d.host.used_gib + " / " + d.host.total_gib + " GiB";
     $("ramPct").textContent = rp + "%";
     $("ramBar").style.width = rp + "%";
-    $("cpuTag").textContent = "CPU " + d.host.cpu_pct + "% · " + d.host.cores + "核";
-    $("hostSub").textContent = "/dev/shm " + d.host.shm_used_gib + "/" + d.host.shm_total_gib + " GiB · NVMe 剩余 " + d.host.disk_free_gib + " / " + d.host.disk_total_gib + " GiB";
+    $("cpuTag").textContent = "CPU " + (hw.cpu ?? d.host.cpu_pct) + "% · " + d.host.cores + "核";
+    const ioTxt = "NVMe 读 " + (hw.disk_read_mb || 0).toFixed(1) + " / 写 " + (hw.disk_write_mb || 0).toFixed(1) + " MB/s";
+    $("hostSub").textContent = "/dev/shm " + d.host.shm_used_gib + "/" + d.host.shm_total_gib + " GiB · " + ioTxt + " · 盘剩 " + d.host.disk_free_gib + " GiB";
   }
 
-  $("sReqs").textContent = sm.total_requests ?? reqs.length;
-  $("dReqs").textContent = "进行中 " + active.length + " · 错误 " + (sm.error_requests || 0);
-  $("sCacheHit").textContent = (x.expert_hit_pct ?? 0) + "%";
-  $("dCacheHit").textContent = "VRAM " + (x.exp_hit || 0) + " / 总 " + (x.exp_total || 0);
-  $("sAvgDec").textContent = (sm.avg_decode_tps || 0) + " tok/s";
+  const avgDec = reqDecs.length ? (reqDecs.reduce((a, b) => a + b, 0) / reqDecs.length) : 0;
+  const ttftList = reqs.map(r => Number(r.first_engine_token_s || 0)).filter(v => v > 0);
+  const avgTtft = ttftList.length ? (ttftList.reduce((a, b) => a + b, 0) / ttftList.length) : null;
+  const hitList = reqs.map(r => Number(r.hit_rate || 0)).filter(v => v > 0);
+  const avgHit = hitList.length ? ((hitList.reduce((a, b) => a + b, 0) / hitList.length) * 100).toFixed(1) : (x.expert_hit_pct || 0);
+
+  $("sReqs").textContent = tot.requests ?? reqs.length;
+  $("dReqs").textContent = "队列 " + (live.queued || 0) + " · 复用 " + (tot.reused || 0) + " tok";
+  $("sCacheHit").textContent = avgHit + "%";
+  $("dCacheHit").textContent = "最近推理 VRAM " + (x.exp_hit || 0) + " / " + (x.exp_total || 0);
+  $("sAvgDec").textContent = avgDec ? avgDec.toFixed(1) + " tok/s" : "--";
   $("dAvgDec").textContent = "峰值 " + peakTps.toFixed(1) + " tok/s";
-  $("sAvgTtft").textContent = sm.avg_ttft_s ? sm.avg_ttft_s + " s" : "--";
-  $("dAvgTtft").textContent = "Prefill " + (x.last_prefill_tps || "--") + " tok/s";
-  $("sDurPct").textContent = lt.total_p50_s ? lt.total_p50_s + " s" : "--";
-  $("dDurPct").textContent = "P95 " + (lt.total_p95_s || "--") + " s";
+  $("sAvgTtft").textContent = avgTtft != null ? avgTtft.toFixed(1) + " s" : "--";
+  $("dAvgTtft").textContent = "最近 Prefill " + (x.last_prefill_tps ?? "--") + " tok/s";
   $("sAvgDf").textContent = x.dspark_tok_pass ? x.dspark_tok_pass + " tok/pass" : "--";
-  $("dAvgDf").textContent = (x.dspark_passes || 0) + " passes";
-  $("sTotIn").textContent = sm.total_prompt_tokens || 0;
-  $("dTotIn").textContent = "最近50条累计";
-  $("sTotOut").textContent = sm.total_output_tokens || 0;
-  $("dTotOut").textContent = "最近50条累计";
+  $("dAvgDf").textContent = "全局均 " + (x.dspark_all_avg ?? "--") + " · Lookup " + (x.lookup_info || "--");
+  $("sConvCache").textContent = (cc.budget_mib || 8192) + " MiB";
+  $("dConvCache").textContent = (cc.slots || 64) + " 槽 · 已复用 " + (cc.requests_reused || 0) + " 次";
+  $("sTotIn").textContent = tot.prompt_tokens ?? 0;
+  $("dTotIn").textContent = "Prefill " + ((tot.prompt_ms || 0) / 1000).toFixed(1) + " s";
+  $("sTotOut").textContent = tot.output_tokens ?? 0;
+  $("dTotOut").textContent = "Decode " + ((tot.decode_ms || 0) / 1000).toFixed(1) + " s";
 
-  const maxTp = drawLineChart("tpChart", d.series, "decode_tps", "#38bdf8", 30);
-  $("tpPeak").textContent = "峰值 " + maxTp.toFixed(1) + " tok/s";
-  const maxPwr = drawLineChart("pwrChart", d.series, "power_w", "#fbbf24", 120);
-  $("pwrPeak").textContent = "峰值 " + maxPwr.toFixed(0) + " W";
+  const tpArr = hist.tok_s || [];
+  const maxTp = drawLineChart("tpChart", tpArr, "#38bdf8", 30);
+  $("tpPeak").textContent = "图峰 " + maxTp.toFixed(1) + " · 历史峰 " + peakTps.toFixed(1) + " tok/s";
+  const pwrArr = hist.gpu_power || [];
+  const maxPwr = drawLineChart("pwrChart", pwrArr, "#fbbf24", 120);
+  $("pwrPeak").textContent = "功耗峰 " + maxPwr.toFixed(0) + " W · PCIe RX " + (hw.gpu_pcie_rx_mb || 0).toFixed(1) + " MB/s";
 
-  $("pipeHealth").textContent = active.length > 0 ? "推理中" : "空闲就绪";
-  $("latBody").innerHTML = [
-    ["TTFT (s)", lt.ttft_avg_s, lt.ttft_p50_s, lt.ttft_p95_s, lt.ttft_p99_s],
-    ["端到端 (s)", lt.total_avg_s, lt.total_p50_s, lt.total_p95_s, lt.total_p99_s],
-    ["Decode (tok/s)", sm.avg_decode_tps, lt.dec_p50_tps, lt.dec_p95_tps, peakTps],
-  ].map(r => "<tr><td>" + r[0] + "</td><td>" + (r[1] ?? "--") + "</td><td>" + (r[2] ?? "--") + "</td><td>" + (r[3] ?? "--") + "</td><td>" + (r[4] ?? "--") + "</td></tr>").join("");
-
-  $("pipePills").innerHTML = [
-    "Arena: " + (x.arena_gib || 48) + " GiB",
-    "Engram: /dev/shm",
-    "Ctx: 131,072",
-    "File Tier: " + (x.file_experts || 5982) + " 专家",
-  ].map(t => '<span class="pill">' + t + '</span>').join("");
+  $("batchTot").textContent = "总路由 " + (x.exp_total || 0) + " 次";
+  const resTiers = [
+    ["VRAM 常驻", vramExp, "#34d399"],
+    ["DDR5 Arena", arenaExp, "#38bdf8"],
+    ["NVMe 冷专家", fileExp, "#fbbf24"],
+  ];
+  $("residencyBox").innerHTML = resTiers.map(([name, cnt, col]) => {
+    const p = ((cnt / totalExp) * 100).toFixed(1);
+    return '<div class="tier-row"><div class="tier-lbl">' + name + '</div><div class="tier-track"><div class="tier-fill" style="width:' + p + '%;background:' + col + ';"></div></div><div class="tier-val">' + cnt + ' (' + p + '%)</div></div>';
+  }).join("");
 
   const expTot = Math.max(1, x.exp_total || 1);
-  const tiers = [
-    ["VRAM Hit", x.exp_hit || 0, "#34d399"],
-    ["PCIe RAM", x.exp_pcie || 0, "#38bdf8"],
-    ["CPU", x.exp_cpu || 0, "#a78bfa"],
-    ["File NVMe", x.exp_file || 0, "#fbbf24"],
+  const routeTiers = [
+    ["最近 VRAM Hit", x.exp_hit || 0, "#34d399"],
+    ["最近 PCIe RAM", x.exp_pcie || 0, "#38bdf8"],
+    ["最近 File NVMe", x.exp_file || 0, "#fbbf24"],
   ];
-  $("batchTot").textContent = "总路由 " + (x.exp_total || 0) + " 次";
-  $("batchBox").innerHTML = tiers.map(([name, cnt, col]) => {
+  $("batchBox").innerHTML = routeTiers.map(([name, cnt, col]) => {
     const p = ((cnt / expTot) * 100).toFixed(1);
     return '<div class="tier-row"><div class="tier-lbl">' + name + '</div><div class="tier-track"><div class="tier-fill" style="width:' + p + '%;background:' + col + ';"></div></div><div class="tier-val">' + cnt + ' (' + p + '%)</div></div>';
   }).join("");
@@ -1530,13 +1544,29 @@ function applySnapshot(d) {
   $("specTag").textContent = ps.total_ms ? ps.total_ms + " ms/pass" : "--";
   $("kernelBody").innerHTML = [
     ["Verify 总耗时", (ps.total_ms ?? "--") + " ms", "单次 DSpark 验证"],
-    ["Dense / Tier", (ps.dense_ms ?? "--") + " / " + (ps.tier_ms ?? "--") + " ms", "稠密层 / MoE专家"],
+    ["Dense / MoE Tier", (ps.dense_ms ?? "--") + " / " + (ps.tier_ms ?? "--") + " ms", "稠密层 / 专家计算"],
     ["Draft + Sample", (ps.draft_ms ?? "--") + " / " + (ps.sample_ms ?? "--") + " ms", "草稿 + 采样"],
     ["File 磁盘阻塞", (ps.file_blocked_ms ?? "--") + " ms", (ps.file_blocked_pct ?? "--") + "% 占比"],
+    ["Arena 动态重排", (x.rebalance_planned ?? "--") + " swaps", "已发布 " + (x.rebalance_published ?? 0)],
   ].map(r => "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td><td class='sub'>" + r[2] + "</td></tr>").join("");
 
+  $("pipeHealth").textContent = (d.status?.loaded ? "已加载" : "就绪") + " · 并发 " + (d.status?.concurrency?.serving ?? 1);
+  $("latBody").innerHTML = [
+    ["会话 KV 缓存", (cc.enabled ? "已开启" : "关闭") + " (" + (cc.slots || 64) + "槽)", "已用 " + ((cc.bytes || 0) / (1024*1024)).toFixed(0) + " / " + (cc.budget_mib || 8192) + " MiB"],
+    ["前缀 / 会话复用", (cc.requests_reused || 0) + " 次", "累计复用 " + (cc.reused_tokens || 0) + " tok"],
+    ["Park / Restore", (cc.parks || 0) + " / " + (cc.restores || 0), "驱逐 " + (cc.evictions || 0)],
+    ["Engram N-gram", "103.0 GiB", "IQ4_NL (/dev/shm 内存盘)"],
+    ["协议方言", "3 种", "/chat/completions · /messages · /responses"],
+  ].map(r => "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td><td class='sub'>" + r[2] + "</td></tr>").join("");
+
+  $("pipePills").innerHTML = [
+    "路由: " + (eng.mode || "0.5 / 0.3"),
+    "KV: " + (x.kv_mode || "NVFP4"),
+    "结构化输出: JSON Schema",
+  ].map(t => '<span class="pill">' + t + '</span>').join("");
+
   $("reqBody").innerHTML = reqs.map(r =>
-    "<tr><td>#" + r.id + "</td><td>" + r.time + "</td><td>" + r.protocol + "</td><td class='" + (r.status < 400 ? "ok" : "err") + "'>" + r.status + "</td><td>" + (r.prompt_tok ?? "--") + "</td><td>" + (r.output_tok ?? "--") + "</td><td>" + (r.ttft_s ?? "--") + "s</td><td>" + (r.total_s ?? "--") + "s</td><td class='ok'>" + (r.decode_tps ?? "--") + "</td></tr>"
+    "<tr><td><code>" + (r.id || "--") + "</code></td><td>" + fmtTime(r.time) + "</td><td>" + (r.finish || "--") + "</td><td>" + (r.prompt_tokens ?? "--") + " (" + (r.reused ?? 0) + ")</td><td>" + (r.output_tokens ?? "--") + "</td><td>" + (r.first_engine_token_s != null ? r.first_engine_token_s.toFixed(1) + "s" : "--") + "</td><td>" + (r.duration_s != null ? r.duration_s.toFixed(1) + "s" : "--") + "</td><td class='ok'>" + (r.decode_tok_s != null ? r.decode_tok_s.toFixed(1) + " tok/s" : "--") + "</td><td class='acc'>" + (r.hit_rate != null ? (r.hit_rate * 100).toFixed(1) + "%" : "--") + "</td><td>" + (r.file_blobs ?? "--") + "</td></tr>"
   ).join("");
 
   renderBottom();
@@ -1558,6 +1588,20 @@ async function initApp() {
 </body>
 </html>
 """
+
+
+def fetch_backend_json(path):
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=2.0)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        if resp.status == 200:
+            return json.loads(raw.decode("utf-8"))
+    except Exception:
+        pass
+    return None
 
 
 def read_gpu_info():
@@ -1621,32 +1665,24 @@ def read_host_info():
         return None
 
 
-def _pct(vals, q):
-    if not vals:
-        return None
-    s = sorted(vals)
-    idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
-    return round(s[idx], 2)
-
-
 def parse_xolotl_log(lines):
     out = {
         "kv_mode": "NVFP4 + MXFP4",
         "vram_experts": 7181,
-        "file_experts": 5982,
-        "arena_gib": 48,
         "engram_info": "103G IQ4_NL (/dev/shm)",
         "last_decode_tps": 0.0,
         "last_prefill_tps": None,
         "dspark_passes": 0,
         "dspark_tok_pass": None,
+        "dspark_all_avg": None,
         "lookup_info": "--",
         "exp_hit": 0,
-        "exp_cpu": 0,
         "exp_pcie": 0,
         "exp_file": 0,
         "exp_total": 0,
         "expert_hit_pct": 0.0,
+        "rebalance_planned": None,
+        "rebalance_published": 0,
         "pass_split": {},
         "dec_samples": [],
     }
@@ -1656,15 +1692,13 @@ def parse_xolotl_log(lines):
         m_v = re.search(r"(\d+)\s+experts stay", ln)
         if m_v:
             out["vram_experts"] = int(m_v.group(1))
-        m_ft = re.search(r"file-tier experts\s+(\d+)", ln)
-        if m_ft:
-            out["file_experts"] = int(m_ft.group(1))
-        m_ag = re.search(r"--arena-gib\s+(\d+)", ln)
-        if m_ag:
-            out["arena_gib"] = int(m_ag.group(1))
-        m_lk = re.search(r"lookup\s+(\d+/\d+)\s+drafts", ln)
+        m_lk = re.search(r"serve:\s+lookup\s+(\d+/\d+)\s+drafts", ln)
         if m_lk:
             out["lookup_info"] = m_lk.group(1)
+        m_reb = re.search(r"arena rebalance:\s+(\d+)\s+swaps planned\s+\(so far\s+\d+\s+retired,\s+(\d+)\s+published", ln)
+        if m_reb:
+            out["rebalance_planned"] = int(m_reb.group(1))
+            out["rebalance_published"] = int(m_reb.group(2))
         m_pr = re.search(r"serve:\s+prompt\s+\d+\s+tokens.*=\s+([\d.]+)\s+tok/s", ln)
         if m_pr:
             out["last_prefill_tps"] = float(m_pr.group(1))
@@ -1673,17 +1707,18 @@ def parse_xolotl_log(lines):
             tps = float(m_dec.group(1))
             out["last_decode_tps"] = tps
             out["dec_samples"].append(tps)
-            h, c, p, f = int(m_dec.group(2)), int(m_dec.group(3)), int(m_dec.group(4)), int(m_dec.group(5))
-            tot = max(1, h + c + p + f)
-            out["exp_hit"], out["exp_cpu"], out["exp_pcie"], out["exp_file"] = h, c, p, f
+            h, p, f = int(m_dec.group(2)), int(m_dec.group(4)), int(m_dec.group(5))
+            tot = max(1, h + p + f)
+            out["exp_hit"], out["exp_pcie"], out["exp_file"] = h, p, f
             out["exp_total"] = tot
             out["expert_hit_pct"] = round((h / tot) * 100.0, 1)
-        m_ds = re.search(r"serve:\s+DSpark\s+(\d+)\s+passes,\s+([\d.]+)\s+tokens/pass", ln)
+        m_ds = re.search(r"serve:\s+DSpark\s+(\d+)\s+passes,\s+([\d.]+)\s+tokens/pass\s+\(all requests\s+([\d.]+)\)", ln)
         if m_ds:
             out["dspark_passes"] = int(m_ds.group(1))
             out["dspark_tok_pass"] = float(m_ds.group(2))
+            out["dspark_all_avg"] = float(m_ds.group(3))
         m_ps = re.search(
-            r"pass split\s+([\d.]+)\s+ms/pass\s+=\s+verify\s+[\d.]+\s+\(dense\s+([\d.]+),\s+tier\s+([\d.]+).*?\)\s+\+\s+sample\s+([\d.]+)\s+\+\s+draft\s+([\d.]+).*?file blocked\s+([\d.]+)\s+ms/pass\s+\(([\d.]+)%\)",
+            r"pass split\s+([\d.]+)\s+ms/pass\s+=\s+verify\s+[\d.]+\s+\(dense\s+([\d.]+),\s+tier\s+([\d.]+).*?\)\s+\+\s+sample\s+([\d.]+)\s+\+\s+draft\s+([\d.]+).*?file blocked\s+([\d.]+)\s+ms/pass\s+\(([\d.]+)%",
             ln,
         )
         if m_ps:
@@ -1700,7 +1735,6 @@ def parse_xolotl_log(lines):
 
 
 def collect_snapshot():
-    global LAST_SAMPLE_TS, LAST_DECODE_TPS
     lines = []
     if SERVER_LOG.exists():
         try:
@@ -1710,79 +1744,32 @@ def collect_snapshot():
     gpu = read_gpu_info()
     host = read_host_info()
     xolotl = parse_xolotl_log(lines)
+    native = fetch_backend_json("/metrics") or {}
+    status = fetch_backend_json("/v1/status") or {}
+    since_ts = (native.get("totals") or {}).get("since")
+    engine_uptime = int(max(0, time.time() - since_ts)) if since_ts else None
 
-    with STATE_LOCK:
-        active = [
-            {
-                "id": v["id"],
-                "protocol": v["protocol"],
-                "elapsed_s": round(time.time() - v["t0"], 1),
-            }
-            for v in ACTIVE_REQUESTS.values()
-        ]
-        recent = list(reversed(list(RECENT_REQUESTS)))
-        now = time.time()
-        if xolotl["last_decode_tps"] > 0:
-            LAST_DECODE_TPS = xolotl["last_decode_tps"]
-        if now - LAST_SAMPLE_TS >= 1.2:
-            LAST_SAMPLE_TS = now
-            HISTORY_SERIES.append({
-                "time": time.strftime("%H:%M:%S"),
-                "decode_tps": LAST_DECODE_TPS,
-                "power_w": gpu["power_w"] if gpu else 0.0,
-                "util_gpu": gpu["util_gpu"] if gpu else 0.0,
-            })
-        series = list(HISTORY_SERIES)
-
-    dec_vals = [r["decode_tps"] for r in recent if r.get("decode_tps")] or xolotl["dec_samples"]
-    ttft_vals = [r["ttft_s"] for r in recent if r.get("ttft_s") is not None]
-    tot_vals = [r["total_s"] for r in recent if r.get("total_s") is not None]
-
-    cfg_lines = [
-        f"Variant: {VARIANT}",
-        f"Model Alias: {MODEL_ALIAS}",
-        "Context Window: 131072 tokens",
-        f"KV Cache: {xolotl['kv_mode']}",
-        f"Engram: {xolotl['engram_info']}",
-        f"RAM Arena: {xolotl['arena_gib']} GiB pinned",
-        f"VRAM Experts: {xolotl['vram_experts']} / 15360",
-        f"Listen Proxy: 127.0.0.1:{LISTEN_PORT} -> 127.0.0.1:{BACKEND_PORT}",
-    ]
+    native_summary = {
+        "engine": native.get("engine"),
+        "live": native.get("live"),
+        "totals": native.get("totals"),
+        "conversation_cache": native.get("conversation_cache"),
+        "hardware": native.get("hardware"),
+        "requests_count": len(native.get("requests") or []),
+    }
 
     return {
         "ok": True,
         "variant": VARIANT,
         "model_alias": MODEL_ALIAS,
-        "uptime_sec": int(time.time() - START_TS),
+        "engine_uptime_sec": engine_uptime,
         "gpu": gpu,
         "host": host,
         "xolotl": xolotl,
-        "summary": {
-            "total_requests": len(recent),
-            "error_requests": sum(1 for r in recent if r.get("status", 200) >= 400),
-            "avg_decode_tps": round(sum(dec_vals) / len(dec_vals), 1) if dec_vals else 0.0,
-            "peak_decode_tps": round(max(dec_vals), 1) if dec_vals else 0.0,
-            "avg_ttft_s": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else None,
-            "total_prompt_tokens": sum(r.get("prompt_tok") or 0 for r in recent),
-            "total_output_tokens": sum(r.get("output_tok") or 0 for r in recent),
-        },
-        "latency": {
-            "ttft_avg_s": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else None,
-            "ttft_p50_s": _pct(ttft_vals, 0.50),
-            "ttft_p95_s": _pct(ttft_vals, 0.95),
-            "ttft_p99_s": _pct(ttft_vals, 0.99),
-            "total_avg_s": round(sum(tot_vals) / len(tot_vals), 2) if tot_vals else None,
-            "total_p50_s": _pct(tot_vals, 0.50),
-            "total_p95_s": _pct(tot_vals, 0.95),
-            "total_p99_s": _pct(tot_vals, 0.99),
-            "dec_p50_tps": _pct(dec_vals, 0.50),
-            "dec_p95_tps": _pct(dec_vals, 0.95),
-        },
-        "series": series,
-        "active_requests": active,
-        "recent_requests": recent,
+        "native": native,
+        "status": status,
+        "native_summary": native_summary,
         "logs": lines[-150:],
-        "config_lines": cfg_lines,
     }
 
 
@@ -1852,7 +1839,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle(self):
-        global REQ_SEQ
         parsed = urlsplit(self.path)
         path_only = parsed.path
         if path_only == "/__proxy_health":
@@ -1923,27 +1909,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body or self.command in ("POST", "PUT", "PATCH"):
             fwd["Content-Length"] = str(len(body))
 
-        track_id = None
-        t0 = time.time()
-        ttft_s = None
-        if self.command == "POST" and path_only in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
-            with STATE_LOCK:
-                REQ_SEQ += 1
-                track_id = REQ_SEQ
-                ACTIVE_REQUESTS[track_id] = {
-                    "id": track_id,
-                    "protocol": "Anthropic" if path_only == "/v1/messages" else "OpenAI",
-                    "t0": t0,
-                }
-
         conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
-        status_code = 500
-        prompt_tok = None
-        output_tok = None
         try:
             conn.request(self.command, self.path, body=body if body else None, headers=fwd)
             resp = conn.getresponse()
-            status_code = resp.status
             self.send_response(resp.status, resp.reason)
             ctype = (resp.getheader("Content-Type") or "").lower()
             is_stream = "text/event-stream" in ctype or resp.getheader("Content-Length") is None
@@ -1953,31 +1922,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if is_stream:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                stream_chunks = 0
                 while True:
                     chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                     if not chunk:
                         break
-                    if ttft_s is None:
-                        ttft_s = round(time.time() - t0, 2)
-                    stream_chunks += 1
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-                output_tok = stream_chunks
             else:
                 data = resp.read()
-                ttft_s = round(time.time() - t0, 2)
                 if path_only.startswith("/v1/") and "application/json" in ctype:
                     data = rewrite_response_json(path_only, data)
-                    try:
-                        parsed_resp = json.loads(data.decode("utf-8"))
-                        usage = parsed_resp.get("usage") or {}
-                        prompt_tok = usage.get("prompt_tokens") or usage.get("input_tokens")
-                        output_tok = usage.get("completion_tokens") or usage.get("output_tokens")
-                    except Exception:
-                        pass
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 if data:
@@ -1985,23 +1941,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
         finally:
             conn.close()
-            if track_id is not None:
-                total_s = round(time.time() - t0, 2)
-                gen_s = max(0.1, total_s - (ttft_s or 0.0)) if ttft_s and total_s > ttft_s else total_s
-                dec_tps = round(output_tok / gen_s, 1) if output_tok and gen_s > 0 else None
-                with STATE_LOCK:
-                    info = ACTIVE_REQUESTS.pop(track_id, {"id": track_id, "protocol": "OpenAI"})
-                    RECENT_REQUESTS.append({
-                        "id": info["id"],
-                        "time": time.strftime("%H:%M:%S"),
-                        "protocol": info["protocol"],
-                        "status": status_code,
-                        "prompt_tok": prompt_tok,
-                        "output_tok": output_tok,
-                        "ttft_s": ttft_s,
-                        "total_s": total_s,
-                        "decode_tps": dec_tps,
-                    })
 
     def do_GET(self):
         self._handle()
