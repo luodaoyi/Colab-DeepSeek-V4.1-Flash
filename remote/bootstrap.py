@@ -1095,9 +1095,21 @@ PANEL_HTML = """<!doctype html>
   .btn-warn { background:#d97706; border-color:#d97706; color:#fff; font-weight:600; }
   .btn-err { background:#dc2626; border-color:#dc2626; color:#fff; font-weight:600; }
   .btn:disabled { opacity:.55; cursor:not-allowed; }
-  .engine-banner { border-radius:10px; padding:11px 14px; margin-bottom:12px; font-size:13px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; border:1px solid var(--active-bd); background:var(--active-bg); }
+  .engine-banner { border-radius:10px; padding:12px 15px; margin-bottom:12px; font-size:13px; display:flex; flex-direction:column; gap:9px; border:1px solid var(--active-bd); background:var(--active-bg); }
   .engine-banner.err-banner { border-color:var(--err); background:rgba(220,38,38,.12); }
   .engine-banner.warn-banner { border-color:var(--warn); background:rgba(217,119,6,.12); }
+  .eb-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+  .prog-track { height:8px; background:var(--bar-bg); border-radius:4px; overflow:hidden; width:100%; }
+  .prog-fill { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .35s; }
+  .prog-fill.err-fill { background:var(--err); }
+  .prog-fill.warn-fill { background:var(--warn); }
+  .stage-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:7px; }
+  .stage-item { padding:7px 9px; border-radius:8px; border:1px solid var(--bd); background:var(--card2); font-size:11.5px; }
+  .stage-item.st-done { border-color:var(--ok); }
+  .stage-item.st-active { border-color:var(--acc); background:var(--badge-bg); }
+  .stage-item.st-fail { border-color:var(--err); background:rgba(220,38,38,.12); }
+  .stage-title { font-weight:600; display:flex; justify-content:space-between; gap:6px; }
+  .stage-sub { color:var(--mut); margin-top:2px; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(275px,1fr)); gap:12px; margin-bottom:12px; }
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:12px; margin-bottom:12px; }
   .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; margin-bottom:12px; }
@@ -1569,29 +1581,49 @@ function applySnapshot(d) {
   const banner = $("engineBanner");
   if (!isRunning) {
     banner.classList.remove("hide", "err-banner", "warn-banner");
-    if (supState === "crashed") banner.classList.add("err-banner");
-    else if (supState === "stopped") banner.classList.add("warn-banner");
+    const prog = sup.progress || {};
+    const pct = prog.progress_pct ?? 0;
+    const verdict = prog.verdict || supState;
+    if (supState === "crashed" || verdict === "failed") banner.classList.add("err-banner");
+    else if (supState === "stopped" || verdict === "stalled_warning") banner.classList.add("warn-banner");
     const elapsedTxt = sup.uptime_s != null ? (" · 已耗时 " + fmtUptime(sup.uptime_s)) : "";
+    const pidTxt = sup.pid ? (" · PID " + sup.pid) : "";
     const detailTxt = supState === "preparing"
       ? (boot.detail || "正在准备模型与引擎文件...")
       : supState === "crashed"
         ? ("退出码 " + (sup.last_exit_code ?? "--") + " · " + (sup.last_error || "请查看下方实时日志"))
         : (sup.loading_detail || boot.detail || "等待引擎就绪...");
-    const titleMap = { preparing: "正在部署/下载依赖", loading: "引擎正在加载模型与 Arena", restarting: "引擎正在重启", crashed: "引擎异常退出 (Web 控制面仍在线)", stopped: "引擎已手动停止" };
-    banner.innerHTML = '<div><strong>' + (titleMap[supState] || supState) + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + '</div></div>' +
-      (supState === "crashed" || supState === "stopped" ? '<button class="btn btn-ok" onclick="engineAction(&quot;start&quot;)">立即拉起引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
+    const titleMap = { preparing: "正在部署/下载依赖", loading: "引擎加载中", restarting: "引擎重启中", crashed: "引擎加载/运行失败 (Web 控制面仍在线)", stopped: "引擎已手动停止" };
+    const fillCls = (supState === "crashed" || verdict === "failed") ? "prog-fill err-fill" : (verdict === "stalled_warning" || supState === "stopped" ? "prog-fill warn-fill" : "prog-fill");
+    const stagesHtml = (prog.stages || []).map(st => {
+      const icon = st.status === "done" ? "✅" : (st.status === "active" ? "⏳" : (st.status === "failed" ? "❌" : "○"));
+      const cls = st.status === "done" ? "st-done" : (st.status === "active" ? "st-active" : (st.status === "failed" ? "st-fail" : "st-pending"));
+      return '<div class="stage-item ' + cls + '"><div class="stage-title"><span>' + icon + ' ' + st.label + '</span><span>' + (st.pct != null ? st.pct + '%' : '') + '</span></div><div class="stage-sub">' + (st.detail || '--') + '</div></div>';
+    }).join("");
+    const actBtn = (supState === "crashed" || supState === "stopped")
+      ? '<button class="btn btn-ok" onclick="engineAction(&quot;start&quot;)">立即拉起引擎</button>'
+      : (verdict === "stalled_warning" ? '<button class="btn btn-warn" onclick="engineAction(&quot;restart&quot;)">卡顿重启引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
+    banner.innerHTML =
+      '<div class="eb-head"><div><strong>' + (titleMap[supState] || supState) + ' · ' + (prog.verdict_text || '') + ' (' + pct + '%)' + pidTxt + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + '</div></div>' + actBtn + '</div>' +
+      '<div class="prog-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
+      (stagesHtml ? '<div class="stage-grid">' + stagesHtml + '</div>' : '');
   } else {
     banner.classList.add("hide");
   }
 
   if (isBusy) {
+    const pr = Number(live.prompt_read || 0), pt = Number(live.prompt_total || live.prompt_tokens || 0);
+    const gen = Number(live.generated || 0), mx = Number(live.max_tokens || 0);
+    const isReading = live.state === "reading";
+    const taskPct = isReading ? (pt > 0 ? Math.min(100, Math.round((pr / pt) * 100)) : 0) : (mx > 0 ? Math.min(100, Math.round((gen / mx) * 100)) : 0);
     $("activeBar").classList.remove("hide");
     $("activeBar").innerHTML = "<strong>实时生成中:</strong> " +
-      '<span class="pill">阶段: ' + (live.phase || live.state) + '</span>' +
-      '<span class="pill">Prompt: ' + (live.prompt_read || 0) + '/' + (live.prompt_total || 0) + '</span>' +
-      '<span class="pill">已生成: ' + (live.generated || 0) + '/' + (live.max_tokens || 0) + ' tok</span>' +
+      '<span class="pill">阶段: ' + (live.phase || live.state) + ' (' + taskPct + '%)</span>' +
+      '<span class="pill">Prompt: ' + pr + '/' + pt + '</span>' +
+      '<span class="pill">已生成: ' + gen + '/' + mx + ' tok</span>' +
       '<span class="pill">实时速度: ' + (live.tok_s || 0).toFixed(1) + ' tok/s</span>' +
-      '<span class="pill">已耗时: ' + (live.elapsed_s || 0).toFixed(1) + 's</span>';
+      '<span class="pill">已耗时: ' + (live.elapsed_s || 0).toFixed(1) + 's</span>' +
+      '<div class="prog-track" style="margin-top:4px;"><div class="prog-fill" style="width:' + taskPct + '%"></div></div>';
   } else {
     $("activeBar").classList.add("hide");
   }
@@ -2092,6 +2124,99 @@ class EngineSupervisor:
                     elif detail:
                         self.loading_detail = detail
 
+    def build_progress(self, log_lines, gpu, host, boot):
+        st_snap = self.status_dict()
+        state = st_snap["state"]
+        text = "\n".join(log_lines or [])
+        spec_ready = SUPERVISOR_SPEC_FILE.exists()
+        has_init = any(k in text for k in ("shadow:", "kv:", "ds41_dense:", "ds41: stage"))
+        has_arena_start = "arena:" in text or "ds41: stage" in text
+        has_arena_done = "arena: pinned" in text or "tier:" in text
+        has_loaded = "loaded in " in text
+        has_dspark = "DSpark:" in text
+        has_vram_done = "VRAM ready seed" in text or "serve: ready" in text
+        has_conv_pool = "serve: conversation pool" in text
+
+        vram_mib = float((gpu or {}).get("mem_used_mib") or 0.0)
+        ram_used = float((host or {}).get("used_gib") or 0.0)
+
+        stages = []
+        # 1. prep
+        if spec_ready:
+            stages.append({"id": "prep", "label": "1. 环境与模型", "status": "done", "pct": 100, "detail": "权重/Engram 已就绪"})
+        else:
+            stages.append({"id": "prep", "label": "1. 环境与模型", "status": "active", "pct": 50, "detail": (boot or {}).get("detail") or "准备文件中"})
+        # 2. init
+        if has_arena_start or has_loaded or state == "running":
+            stages.append({"id": "init", "label": "2. 引擎与 v4-fast", "status": "done", "pct": 100, "detail": "Shadow 与内核已映射"})
+        elif has_init:
+            stages.append({"id": "init", "label": "2. 引擎与 v4-fast", "status": "active", "pct": 60, "detail": "正在映射权重与路由"})
+        else:
+            stages.append({"id": "init", "label": "2. 引擎与 v4-fast", "status": "pending", "pct": 0, "detail": "等待启动"})
+        # 3. arena
+        if has_arena_done or has_loaded or state == "running":
+            stages.append({"id": "arena", "label": "3. DDR5 Arena", "status": "done", "pct": 100, "detail": "52 GiB 内存池已锁定"})
+        elif has_arena_start:
+            apct = int(min(95, max(10, ((ram_used - 105.0) / 52.0) * 100))) if ram_used > 105 else 20
+            stages.append({"id": "arena", "label": "3. DDR5 Arena", "status": "active", "pct": apct, "detail": f"填充中 ({ram_used:.1f} GiB)"})
+        else:
+            stages.append({"id": "arena", "label": "3. DDR5 Arena", "status": "pending", "pct": 0, "detail": "等待初始化"})
+        # 4. dspark
+        if has_dspark or has_vram_done or state == "running":
+            stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "done", "pct": 100, "detail": "2.91 GB 已上卡"})
+        elif has_loaded:
+            stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "active", "pct": 60, "detail": "正在载入 Q2_K sidecar"})
+        else:
+            stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "pending", "pct": 0, "detail": "等待主干加载"})
+        # 5. vram
+        if has_vram_done or state == "running":
+            stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "done", "pct": 100, "detail": f"{vram_mib/1024:.1f} GiB 专家已就位"})
+        elif has_dspark:
+            vpct = int(min(95, max(15, (vram_mib / 96200.0) * 100))) if vram_mib > 0 else 20
+            vdet = f"显存已满 ({vram_mib/1024:.1f} GiB)，收尾注册中" if vram_mib >= 94000 else f"填充显存中 ({vram_mib/1024:.1f} GiB)"
+            stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "active", "pct": vpct, "detail": vdet})
+        else:
+            stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "pending", "pct": 0, "detail": "等待 Arena 完成"})
+        # 6. ready
+        if state == "running":
+            stages.append({"id": "ready", "label": "6. 会话池与 API", "status": "done", "pct": 100, "detail": "/v1/models 200 就绪"})
+        elif has_conv_pool or has_vram_done:
+            stages.append({"id": "ready", "label": "6. 会话池与 API", "status": "active", "pct": 80, "detail": "正在开放 HTTP API"})
+        else:
+            stages.append({"id": "ready", "label": "6. 会话池与 API", "status": "pending", "pct": 0, "detail": "等待 VRAM 就绪"})
+
+        weights = [10, 15, 35, 10, 25, 5]
+        if state == "running":
+            for s in stages:
+                s["status"] = "done"
+                s["pct"] = 100
+            return {"progress_pct": 100, "verdict": "ready", "verdict_text": "加载成功 · API 已就绪", "stages": stages}
+
+        if state == "crashed":
+            marked = False
+            for s in stages:
+                if not marked and s["status"] != "done":
+                    s["status"] = "failed"
+                    s["detail"] = st_snap.get("last_error") or "进程异常退出"
+                    marked = True
+            pct = int(sum(w * (s["pct"] / 100.0) for w, s in zip(weights, stages)))
+            return {"progress_pct": pct, "verdict": "failed", "verdict_text": f"加载失败 (退出码 {st_snap.get('last_exit_code')})", "stages": stages}
+
+        if state == "stopped":
+            pct = int(sum(w * (s["pct"] / 100.0) for w, s in zip(weights, stages)))
+            return {"progress_pct": pct, "verdict": "stopped", "verdict_text": "引擎已手动停止", "stages": stages}
+
+        pct = int(min(99, sum(w * (s["pct"] / 100.0) for w, s in zip(weights, stages))))
+        log_stale_s = 0
+        if SERVER_LOG.exists():
+            try:
+                log_stale_s = time.time() - SERVER_LOG.stat().st_mtime
+            except Exception:
+                log_stale_s = 0
+        if state in ("loading", "restarting") and log_stale_s > 180:
+            return {"progress_pct": pct, "verdict": "stalled_warning", "verdict_text": f"疑似卡顿 (日志 {int(log_stale_s)}s 无更新)", "stages": stages}
+        return {"progress_pct": pct, "verdict": "loading", "verdict_text": "正在加载中", "stages": stages}
+
     def status_dict(self):
         with self.lock:
             now = time.time()
@@ -2129,6 +2254,7 @@ def collect_snapshot():
     xolotl = parse_xolotl_log(lines)
     sup = SUPERVISOR.status_dict()
     boot = read_bootstrap_state()
+    sup["progress"] = SUPERVISOR.build_progress(lines, gpu, host, boot)
     native = fetch_backend_json("/metrics") or {} if sup["state"] == "running" else {}
     status = fetch_backend_json("/v1/status") or {} if sup["state"] == "running" else {}
     since_ts = (native.get("totals") or {}).get("since")
