@@ -52,6 +52,8 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (flags['full-engram'] !== undefined) merged.full_engram = String(flags['full-engram']) !== 'false' && flags['full-engram'] !== false;
   if (flags['engram-dir']) merged.engram_dir = String(flags['engram-dir']);
   if (flags['arena-gib']) merged.arena_gib = Number(flags['arena-gib']);
+  if (flags['fast-mode'] !== undefined) merged.fast_mode = String(flags['fast-mode']) !== 'false' && flags['fast-mode'] !== false;
+  if (flags['prompt-batch']) merged.prompt_batch = Number(flags['prompt-batch']);
   if (flags.dspark !== undefined) merged.dspark = String(flags.dspark) !== 'false' && flags.dspark !== false;
   if (flags['prepare-only'] !== undefined) merged.prepare_only = String(flags['prepare-only']) !== 'false' && flags['prepare-only'] !== false;
   if (flags.tunnel) merged.tunnel = String(flags.tunnel);
@@ -65,6 +67,8 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   merged.accelerator = 'G4';
   if (!merged.variant) merged.variant = 'xolotl-xq-v4-uncensored';
   if (!merged.ctx_size) merged.ctx_size = 1048576;
+  if (merged.fast_mode === undefined) merged.fast_mode = true;
+  if (!merged.prompt_batch) merged.prompt_batch = 65536;
   return merged;
 }
 

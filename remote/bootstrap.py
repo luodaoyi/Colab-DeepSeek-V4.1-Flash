@@ -26,6 +26,8 @@ SERVER_LOG = Path("/tmp/ds41_server.log")
 PROXY_SCRIPT = Path("/tmp/colab_ds41_proxy.py")
 PROXY_LOG = Path("/tmp/ds41_proxy.log")
 TUNNEL_LOG = Path("/tmp/ds41_tunnel.log")
+BOOTSTRAP_STATE_FILE = Path("/tmp/ds41_bootstrap_state.json")
+SUPERVISOR_SPEC_FILE = Path("/tmp/ds41_supervisor.json")
 CLOUDFLARED_BIN = Path("/usr/local/bin/cloudflared")
 NGROK_BIN = Path("/usr/local/bin/ngrok")
 
@@ -39,6 +41,15 @@ VARIANTS: dict[str, dict[str, Any]] = {
             "v4/SHA256SUMS",
             "v4/rank-1017-v4.bin",
             "v4/V41-XQ-1017-v4.gguf.experts.json",
+        ],
+        "fast_files": [
+            "v4-fast/SHA256SUMS",
+            "v4-fast/V41-XQ-1017-v4.fast.list",
+            "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s",
+            "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g10d143",
+            "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g10d42",
+            "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g143d10",
+            "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g42d10",
         ],
         "dspark_file": "V41-MTP-Vision-1017.Q2_K.gguf",
         "engram_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -100,6 +111,19 @@ VARIANTS: dict[str, dict[str, Any]] = {
 def log(msg: str) -> None:
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
+
+def write_bootstrap_state(phase: str, detail: str, extra: dict[str, Any] | None = None) -> None:
+    payload: dict[str, Any] = {
+        "phase": phase,
+        "detail": detail,
+        "updated_at": time.time(),
+    }
+    if extra:
+        payload.update(extra)
+    tmp = BOOTSTRAP_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(BOOTSTRAP_STATE_FILE)
 
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -307,7 +331,7 @@ def stage_variant_weights(cfg: dict[str, Any]) -> tuple[Path, Path | None, bool]
     return first_shard, mmproj_path, bool(spec.get("hybrid_offload", True))
 
 
-def start_llama_server(
+def build_llama_supervisor_spec(
     llama_bin: Path,
     lib_dir: Path,
     first_shard: Path,
@@ -315,8 +339,8 @@ def start_llama_server(
     hybrid_offload: bool,
     cfg: dict[str, Any],
     backend_port: int,
-) -> subprocess.Popen[str]:
-    ctx_size = int(cfg.get("ctx_size", 131072))
+) -> dict[str, Any]:
+    ctx_size = int(cfg.get("ctx_size", 1048576))
     alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
     cmd = [
         str(llama_bin),
@@ -338,34 +362,25 @@ def start_llama_server(
     if mmproj_path and mmproj_path.exists():
         cmd.extend(["--mmproj", str(mmproj_path)])
 
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
-
-    log(f"Starting llama-server (ctx={ctx_size}, hybrid_offload={hybrid_offload}, vision={bool(mmproj_path)})...")
-    log_f = open(SERVER_LOG, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        env=env,
-        text=True,
-        start_new_session=True,
-    )
-    deadline = time.time() + 600
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            tail = "\n".join(SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
-            raise RuntimeError(f"llama-server exited early (code={proc.returncode}):\n{tail}")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{backend_port}/health", timeout=2) as resp:
-                if resp.status == 200:
-                    log("llama-server is ready.")
-                    return proc
-        except Exception:
-            pass
-        time.sleep(2.0)
-    raise TimeoutError("Timed out waiting for llama-server /health")
+    env_overrides = {
+        "LD_LIBRARY_PATH": f"{lib_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}",
+    }
+    spec = {
+        "engine": "llama.cpp",
+        "cmd": cmd,
+        "env_overrides": env_overrides,
+        "log_path": str(SERVER_LOG),
+        "backend_port": backend_port,
+        "health_path": "/health",
+        "kill_patterns": ["llama-server"],
+        "meta": {
+            "ctx_size": ctx_size,
+            "hybrid_offload": hybrid_offload,
+            "vision": bool(mmproj_path and mmproj_path.exists()),
+        },
+    }
+    SUPERVISOR_SPEC_FILE.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    return spec
 
 
 def run_aria2(entries: list[str], hf_token: str = "", label: str = "files") -> None:
@@ -533,6 +548,22 @@ def download_xolotl_v4(cfg: dict[str, Any]) -> Path:
     if not (joined.exists() and joined.stat().st_size > 100 * 1024 ** 3):
         log("Reassembling V41-XQ-1017-v4.gguf (--delete-parts)...")
         subprocess.run(["bash", str(v4_dir / "reassemble.sh"), str(v4_dir), "--delete-parts"], check=True)
+
+    if bool(cfg.get("fast_mode", True)) and spec.get("fast_files"):
+        fast_dir = model_dir / "v4-fast"
+        fast_dir.mkdir(parents=True, exist_ok=True)
+        fast_dl: list[str] = []
+        for rel in spec["fast_files"]:
+            dst = model_dir / rel
+            if dst.exists() and dst.stat().st_size > 0:
+                continue
+            url = f"https://huggingface.co/{repo}/resolve/main/{rel}"
+            fast_dl.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
+        if fast_dl:
+            write_bootstrap_state("downloading_v4_fast", f"正在下载 v4-fast 2-bit shadow 文件 ({len(fast_dl)} 个, 约 37.4 GiB)...")
+            run_aria2(fast_dl, hf_token=hf_token, label="Xolotl v4-fast 2-bit shadow (37.4 GiB)")
+        else:
+            log(f"v4-fast shadow ready: {fast_dir}")
 
     return model_dir
 
@@ -853,7 +884,7 @@ def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
     return engram_dir
 
 
-def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> subprocess.Popen[str]:
+def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> dict[str, Any]:
     ctx_size = int(cfg.get("ctx_size", 1048576))
     alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
     total_ram_gib = 176.0
@@ -873,6 +904,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
     req_arena = int(cfg.get("arena_gib", 52) or 52)
     max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
     arena_gib = max(32, min(req_arena, max_safe))
+    prompt_batch = int(cfg.get("prompt_batch", 65536) or 65536)
 
     v4_dir = model_dir / "v4"
     server_cfg_path = Path("/tmp/xolotl_ds41.json")
@@ -885,11 +917,28 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
         "STRATA_ENGINE_STALL_S": "0",
         "STRATA_SERVE_STEP_MAX": "768",
         "STRATA_SERVE_PASS_BIAS": "1",
+        "STRATA_PRESTAGE_GIB": "4.0",
+        "STRATA_PROMPT_BATCH": str(prompt_batch),
     }
     if cfg.get("dspark", True):
         dspark_path = model_dir / "V41-MTP-Vision-1017.Q2_K.gguf"
         if dspark_path.exists():
             env_map["STRATA_SERVE_DSPARK"] = str(dspark_path)
+
+    shadow_str = ""
+    if bool(cfg.get("fast_mode", True)):
+        fast_dir = model_dir / "v4-fast"
+        fast_list_file = fast_dir / "V41-XQ-1017-v4.fast.list"
+        if fast_list_file.exists():
+            parts = [p.strip() for p in fast_list_file.read_text(encoding="utf-8").strip().split(":") if p.strip()]
+            resolved = [str(fast_dir / p) for p in parts if (fast_dir / p).exists()]
+            if len(resolved) == len(parts) and resolved:
+                shadow_str = ":".join(resolved)
+                env_map["XOLOTL_SHADOW"] = shadow_str
+                env_map["STRATA_SHADOW"] = shadow_str
+                log(f"v4-fast 2-bit shadow enabled ({len(resolved)} files)")
+            else:
+                log("Warning: v4-fast list incomplete; starting without shadow")
 
     xolotl_cfg = {
         "exe": str(XOLOTL_ROOT / "tools" / "v41" / "serve" / "ds41-engine.sh"),
@@ -907,7 +956,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
             "--route-bias", "0.5",
             "--route-bias-file", "0.3",
             "--arena-gib", str(arena_gib),
-            "--prompt-batch", "12288",
+            "--prompt-batch", str(prompt_batch),
         ],
         "tokenizer": str(model_dir / "tokenizer"),
         "model_name": alias,
@@ -921,13 +970,17 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
     }
     server_cfg_path.write_text(json.dumps(xolotl_cfg, indent=2), encoding="utf-8")
 
-    log(f"Starting Xolotl serve_ds41 (ctx={ctx_size}, arena_gib={arena_gib}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})...")
-    log_f = open(SERVER_LOG, "w", encoding="utf-8")
-    serve_env = os.environ.copy()
-    serve_env["STRATA_ENGINE_STALL_S"] = "0"
-    serve_env["STRATA_STREAM_WRITE_TIMEOUT_S"] = "0"
-    proc = subprocess.Popen(
-        [
+    env_overrides = {
+        "STRATA_ENGINE_STALL_S": "0",
+        "STRATA_STREAM_WRITE_TIMEOUT_S": "0",
+    }
+    if shadow_str:
+        env_overrides["XOLOTL_SHADOW"] = shadow_str
+        env_overrides["STRATA_SHADOW"] = shadow_str
+
+    spec = {
+        "engine": "xolotl",
+        "cmd": [
             sys.executable, "-u",
             str(XOLOTL_ROOT / "tools" / "v41" / "serve" / "serve_ds41.py"),
             "--engine", "strata",
@@ -936,27 +989,22 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
             "--port", str(backend_port),
             "--no-api-key",
         ],
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        env=serve_env,
-        text=True,
-        start_new_session=True,
-    )
-    deadline = time.time() + 600
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            tail = "\n".join(SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
-            raise RuntimeError(f"Xolotl serve_ds41 exited early (code={proc.returncode}):\n{tail}")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{backend_port}/v1/models", timeout=2) as resp:
-                if resp.status == 200:
-                    log("Xolotl serve_ds41 is ready.")
-                    return proc
-        except Exception:
-            pass
-        time.sleep(2.5)
-    raise TimeoutError("Timed out waiting for Xolotl /v1/models")
+        "env_overrides": env_overrides,
+        "log_path": str(SERVER_LOG),
+        "backend_port": backend_port,
+        "health_path": "/v1/models",
+        "kill_patterns": ["ds41_generate", "serve_ds41.py"],
+        "meta": {
+            "ctx_size": ctx_size,
+            "arena_gib": arena_gib,
+            "prompt_batch": prompt_batch,
+            "fast_mode": bool(shadow_str),
+            "dspark": bool(env_map.get("STRATA_SERVE_DSPARK")),
+        },
+    }
+    SUPERVISOR_SPEC_FILE.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    log(f"Supervisor spec written (ctx={ctx_size}, arena_gib={arena_gib}, prompt_batch={prompt_batch}, fast_mode={bool(shadow_str)}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})")
+    return spec
 
 
 PROXY_SOURCE = r'''#!/usr/bin/env python3
@@ -969,8 +1017,11 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -982,6 +1033,8 @@ API_KEY = os.environ.get("COLAB_DS41_API_KEY", "")
 VARIANT = os.environ.get("COLAB_DS41_VARIANT", "xolotl-xq-v4-uncensored")
 MODEL_ALIAS = os.environ.get("COLAB_DS41_MODEL_ALIAS", "DeepSeek-V4.1-Flash")
 SERVER_LOG = Path("/tmp/ds41_server.log")
+BOOTSTRAP_STATE_FILE = Path("/tmp/ds41_bootstrap_state.json")
+SUPERVISOR_SPEC_FILE = Path("/tmp/ds41_supervisor.json")
 COOKIE_NAME = "colab_ds41_auth"
 SESSION_TOKEN = (
     hmac.new(API_KEY.encode("utf-8"), b"colab-ds41-session", hashlib.sha256).hexdigest()
@@ -1036,7 +1089,13 @@ PANEL_HTML = """<!doctype html>
   .btn:hover { border-color:var(--acc); }
   .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; font-weight:600; }
   .btn-pri:hover { background:#0369a1; }
+  .btn-ok { background:#059669; border-color:#059669; color:#fff; font-weight:600; }
+  .btn-warn { background:#d97706; border-color:#d97706; color:#fff; font-weight:600; }
+  .btn-err { background:#dc2626; border-color:#dc2626; color:#fff; font-weight:600; }
   .btn:disabled { opacity:.55; cursor:not-allowed; }
+  .engine-banner { border-radius:10px; padding:11px 14px; margin-bottom:12px; font-size:13px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; border:1px solid var(--active-bd); background:var(--active-bg); }
+  .engine-banner.err-banner { border-color:var(--err); background:rgba(220,38,38,.12); }
+  .engine-banner.warn-banner { border-color:var(--warn); background:rgba(217,119,6,.12); }
   .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(275px,1fr)); gap:12px; margin-bottom:12px; }
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:12px; margin-bottom:12px; }
   .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; margin-bottom:12px; }
@@ -1123,11 +1182,15 @@ PANEL_HTML = """<!doctype html>
         <option value="max">思考: 极限 (100)</option>
       </select>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">流式测速</button>
+      <button id="btnStart" class="btn btn-ok" onclick="engineAction('start')">启动引擎</button>
+      <button id="btnRestart" class="btn btn-warn" onclick="engineAction('restart')">重启引擎</button>
+      <button id="btnStop" class="btn btn-err" onclick="engineAction('stop')">停止引擎</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
       <button class="btn" onclick="doLogout()">退出</button>
     </div>
   </div>
 
+  <div id="engineBanner" class="engine-banner hide"></div>
   <div id="activeBar" class="active-bar hide"></div>
 
   <div class="grid4">
@@ -1428,6 +1491,23 @@ async function runQuickTest() {
   }
 }
 
+async function engineAction(act) {
+  const labels = { start: "启动引擎", restart: "重启引擎", stop: "停止引擎" };
+  const btn = act === "start" ? $("btnStart") : (act === "restart" ? $("btnRestart") : $("btnStop"));
+  if (btn) btn.disabled = true;
+  $("testRes").textContent = "正在执行: " + (labels[act] || act) + "...";
+  try {
+    const r = await fetch("/api/panel/engine/" + act, { method: "POST" });
+    const d = await r.json();
+    $("testRes").textContent = d.ok ? ("指令已发送: " + (labels[act] || act) + " (" + (d.state || "--") + ")") : ("操作失败: " + (d.error || r.status));
+    await refresh();
+  } catch (e) {
+    $("testRes").textContent = "请求失败: " + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function refresh() {
   if (paused) return;
   const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
@@ -1451,13 +1531,56 @@ function applySnapshot(d) {
   const cc = nat.conversation_cache || {};
   const reqs = nat.requests || [];
   const hist = nat.history || {};
+  const sup = d.supervisor || {};
+  const boot = d.bootstrap || {};
+
+  const supState = sup.state || (Object.keys(nat).length ? "running" : "preparing");
+  const isRunning = supState === "running";
+  const isBusy = isRunning && live.state && live.state !== "idle";
 
   $("mAlias").textContent = d.model_alias || eng.model || "DeepSeek-V4.1-Flash";
   $("mEngine").textContent = "Xolotl · " + (eng.mode || "fast routing");
-  $("mSpecBadge").textContent = (x.kv_mode || "KV NVFP4") + " · " + (x.engram_info || "103G RAM Engram");
-  const isBusy = live.state && live.state !== "idle";
-  $("mStateBadge").textContent = isBusy ? ("推理中 (" + (live.phase || live.state) + ")") : "空闲就绪";
-  $("mUptime").textContent = "引擎运行 " + fmtUptime(d.engine_uptime_sec ?? d.uptime_sec);
+  const specMeta = sup.meta || {};
+  const fastTag = (x.shadow_info && x.shadow_info !== "--") ? ("v4-fast (" + x.shadow_info + ")") : (specMeta.fast_mode ? "v4-fast" : "V4全精度");
+  const pbVal = specMeta.prompt_batch || 65536;
+  const pbTag = "PB " + (pbVal >= 1024 ? Math.round(pbVal / 1024) + "K" : pbVal);
+
+  const badgeMap = {
+    preparing: ["准备环境中", "badge"],
+    loading: ["引擎加载中", "badge"],
+    restarting: ["引擎重启中", "badge"],
+    crashed: ["引擎已崩溃", "badge err"],
+    stopped: ["引擎已停止", "badge warn"],
+    running: [isBusy ? ("推理中 (" + (live.phase || live.state) + ")") : "空闲就绪", "badge ok"],
+  };
+  const [bTxt, bCls] = badgeMap[supState] || ["未知状态", "badge"];
+  $("mStateBadge").textContent = bTxt;
+  $("mStateBadge").className = bCls;
+  $("liveDot").style.background = supState === "crashed" ? "var(--err)" : (isRunning ? "var(--ok)" : "var(--warn)");
+  $("mUptime").textContent = "引擎运行 " + fmtUptime(d.engine_uptime_sec ?? sup.uptime_s);
+
+  if ($("btnStart")) $("btnStart").disabled = (supState === "running" || supState === "loading" || supState === "restarting" || supState === "preparing");
+  if ($("btnRestart")) $("btnRestart").disabled = (supState === "preparing");
+  if ($("btnStop")) $("btnStop").disabled = (supState === "stopped" || supState === "preparing");
+  if ($("benchBtn")) $("benchBtn").disabled = !isRunning;
+
+  const banner = $("engineBanner");
+  if (!isRunning) {
+    banner.classList.remove("hide", "err-banner", "warn-banner");
+    if (supState === "crashed") banner.classList.add("err-banner");
+    else if (supState === "stopped") banner.classList.add("warn-banner");
+    const elapsedTxt = sup.uptime_s != null ? (" · 已耗时 " + fmtUptime(sup.uptime_s)) : "";
+    const detailTxt = supState === "preparing"
+      ? (boot.detail || "正在准备模型与引擎文件...")
+      : supState === "crashed"
+        ? ("退出码 " + (sup.last_exit_code ?? "--") + " · " + (sup.last_error || "请查看下方实时日志"))
+        : (sup.loading_detail || boot.detail || "等待引擎就绪...");
+    const titleMap = { preparing: "正在部署/下载依赖", loading: "引擎正在加载模型与 Arena", restarting: "引擎正在重启", crashed: "引擎异常退出 (Web 控制面仍在线)", stopped: "引擎已手动停止" };
+    banner.innerHTML = '<div><strong>' + (titleMap[supState] || supState) + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + '</div></div>' +
+      (supState === "crashed" || supState === "stopped" ? '<button class="btn btn-ok" onclick="engineAction(\'start\')">立即拉起引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
+  } else {
+    banner.classList.add("hide");
+  }
 
   if (isBusy) {
     $("activeBar").classList.remove("hide");
@@ -1496,9 +1619,9 @@ function applySnapshot(d) {
   const totalExp = 15360;
   const fileExp = Math.max(0, totalExp - vramExp - arenaExp);
   const residentPct = (((vramExp + arenaExp) / totalExp) * 100).toFixed(1);
-  const ctxVal = Number(eng.ctx || 1048576);
+  const ctxVal = Number(eng.ctx || specMeta.ctx_size || 1048576);
   const ctxLabel = ctxVal >= 1048576 ? (ctxVal / 1048576).toFixed(0) + "M Ctx" : (ctxVal / 1024).toFixed(0) + "K Ctx";
-  $("mSpecBadge").textContent = ctxLabel + " " + (x.kv_mode || "NVFP4 KV") + " · " + (x.engram_info || "103G RAM Engram");
+  $("mSpecBadge").textContent = ctxLabel + " " + (x.kv_mode || "NVFP4 KV") + " · " + fastTag + " · " + pbTag + " · " + (x.engram_info || "103G RAM Engram");
   $("cacheAvgTag").textContent = ctxLabel;
   $("ctxInfo").textContent = vramExp + " VRAM + " + arenaExp + " RAM";
   $("kvPct").textContent = residentPct + "% 内存驻留";
@@ -1589,6 +1712,8 @@ function applySnapshot(d) {
   $("pipePills").innerHTML = [
     "路由: " + (eng.mode || "0.5 / 0.3"),
     "KV: " + (x.kv_mode || "NVFP4"),
+    "Shadow: " + fastTag,
+    "Prefill: " + pbTag,
     "结构化输出: JSON Schema",
   ].map(t => '<span class="pill">' + t + '</span>').join("");
 
@@ -1697,6 +1822,7 @@ def parse_xolotl_log(lines):
         "kv_mode": "NVFP4 + MXFP4",
         "vram_experts": 7181,
         "engram_info": "103G IQ4_NL (/dev/shm)",
+        "shadow_info": "--",
         "last_decode_tps": 0.0,
         "last_prefill_tps": None,
         "dspark_passes": 0,
@@ -1716,6 +1842,11 @@ def parse_xolotl_log(lines):
     for ln in lines:
         if "kv: compressed KV" in ln:
             out["kv_mode"] = ln.split("kv:", 1)[1].strip().split("(")[0].strip()
+        m_sh = re.search(r"shadow:\s+(\d+)\s+experts", ln)
+        if m_sh:
+            out["shadow_info"] = m_sh.group(1) + " experts"
+        elif "shadow: NOT used" in ln:
+            out["shadow_info"] = "未生效"
         m_v = re.search(r"(\d+)\s+experts stay", ln)
         if m_v:
             out["vram_experts"] = int(m_v.group(1))
@@ -1761,6 +1892,197 @@ def parse_xolotl_log(lines):
     return out
 
 
+def read_bootstrap_state():
+    if BOOTSTRAP_STATE_FILE.exists():
+        try:
+            return json.loads(BOOTSTRAP_STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"phase": "preparing", "detail": "正在初始化控制面..."}
+
+
+class EngineSupervisor:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.log_f = None
+        self.state = "preparing"
+        self.started_at = None
+        self.ready_at = None
+        self.crashed_at = None
+        self.last_exit_code = None
+        self.last_error = ""
+        self.loading_detail = ""
+        self.meta = {}
+        self.health_path = "/v1/models"
+        self.kill_patterns = ["ds41_generate", "serve_ds41.py"]
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._thread.start()
+
+    def _kill_patterns_locked(self):
+        for pat in self.kill_patterns:
+            try:
+                subprocess.run(["pkill", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
+    def _stop_proc_locked(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            deadline = time.time() + 5.0
+            while time.time() < deadline and self.proc.poll() is None:
+                time.sleep(0.2)
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+        self._kill_patterns_locked()
+        if self.log_f is not None:
+            try:
+                self.log_f.close()
+            except Exception:
+                pass
+            self.log_f = None
+        self.proc = None
+
+    def start(self):
+        with self.lock:
+            if not SUPERVISOR_SPEC_FILE.exists():
+                return {"ok": False, "error": "引擎尚未准备就绪，请等待模型下载完成"}
+            if self.proc is not None and self.proc.poll() is None and self.state in ("loading", "running", "restarting"):
+                return {"ok": True, "state": self.state, "detail": "引擎已在运行或加载中"}
+            spec = json.loads(SUPERVISOR_SPEC_FILE.read_text(encoding="utf-8"))
+            self.meta = spec.get("meta") or {}
+            self.health_path = spec.get("health_path") or "/v1/models"
+            self.kill_patterns = spec.get("kill_patterns") or ["ds41_generate", "serve_ds41.py"]
+            self._kill_patterns_locked()
+            time.sleep(0.5)
+
+            log_path = Path(spec.get("log_path") or str(SERVER_LOG))
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.log_f = open(log_path, "w", encoding="utf-8")
+
+            env = os.environ.copy()
+            for k, v in (spec.get("env_overrides") or {}).items():
+                env[str(k)] = str(v)
+
+            self.proc = subprocess.Popen(
+                spec["cmd"],
+                stdin=subprocess.DEVNULL,
+                stdout=self.log_f,
+                stderr=subprocess.STDOUT,
+                env=env,
+                text=True,
+                start_new_session=True,
+            )
+            self.state = "loading"
+            self.started_at = time.time()
+            self.ready_at = None
+            self.crashed_at = None
+            self.last_exit_code = None
+            self.last_error = ""
+            self.loading_detail = "正在拉起推理引擎进程..."
+            return {"ok": True, "state": self.state, "pid": self.proc.pid}
+
+    def stop(self):
+        with self.lock:
+            self.state = "stopped"
+            self._stop_proc_locked()
+            self.loading_detail = "引擎已手动停止"
+            return {"ok": True, "state": self.state}
+
+    def restart(self):
+        with self.lock:
+            self.state = "restarting"
+            self._stop_proc_locked()
+            self.loading_detail = "正在清理旧进程并重启..."
+        return self.start()
+
+    def _probe_health(self, health_path):
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=1.5)
+            conn.request("GET", health_path)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            return resp.status == 200
+        except Exception:
+            return False
+
+    def _extract_loading_detail(self):
+        if not SERVER_LOG.exists():
+            return ""
+        try:
+            tail = SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            for ln in reversed(tail):
+                s = ln.strip()
+                if any(k in s for k in ("serve: ready", "VRAM ready seed", "DSpark:", "loaded in", "tier:", "arena:", "still starting", "shadow:")):
+                    return s[-160:]
+            return tail[-1][-160:] if tail else ""
+        except Exception:
+            return ""
+
+    def _poll_loop(self):
+        while True:
+            time.sleep(1.5)
+            with self.lock:
+                if self.proc is None:
+                    if SUPERVISOR_SPEC_FILE.exists() and self.state == "preparing":
+                        self.loading_detail = "准备完成，等待拉起引擎..."
+                    continue
+                rc = self.proc.poll()
+                if rc is not None:
+                    if self.state not in ("stopped", "restarting"):
+                        self.state = "crashed"
+                        self.crashed_at = time.time()
+                        self.last_exit_code = rc
+                        self.last_error = self._extract_loading_detail() or f"Process exited with code {rc}"
+                    continue
+                cur_state = self.state
+                hp = self.health_path
+            healthy = self._probe_health(hp)
+            detail = self._extract_loading_detail() if cur_state in ("loading", "restarting") else ""
+            with self.lock:
+                if self.proc is not None and self.proc.poll() is None:
+                    if healthy and self.state in ("loading", "restarting"):
+                        self.state = "running"
+                        self.ready_at = time.time()
+                        self.loading_detail = ""
+                    elif detail:
+                        self.loading_detail = detail
+
+    def status_dict(self):
+        with self.lock:
+            now = time.time()
+            uptime_s = None
+            if self.state == "running" and self.ready_at:
+                uptime_s = int(max(0, now - self.ready_at))
+            elif self.state in ("loading", "restarting") and self.started_at:
+                uptime_s = int(max(0, now - self.started_at))
+            return {
+                "state": self.state,
+                "pid": self.proc.pid if (self.proc and self.proc.poll() is None) else None,
+                "uptime_s": uptime_s,
+                "started_at": self.started_at,
+                "ready_at": self.ready_at,
+                "crashed_at": self.crashed_at,
+                "last_exit_code": self.last_exit_code,
+                "last_error": self.last_error,
+                "loading_detail": self.loading_detail,
+                "meta": self.meta,
+            }
+
+
+SUPERVISOR = EngineSupervisor()
+
+
 def collect_snapshot():
     lines = []
     if SERVER_LOG.exists():
@@ -1771,10 +2093,12 @@ def collect_snapshot():
     gpu = read_gpu_info()
     host = read_host_info()
     xolotl = parse_xolotl_log(lines)
-    native = fetch_backend_json("/metrics") or {}
-    status = fetch_backend_json("/v1/status") or {}
+    sup = SUPERVISOR.status_dict()
+    boot = read_bootstrap_state()
+    native = fetch_backend_json("/metrics") or {} if sup["state"] == "running" else {}
+    status = fetch_backend_json("/v1/status") or {} if sup["state"] == "running" else {}
     since_ts = (native.get("totals") or {}).get("since")
-    engine_uptime = int(max(0, time.time() - since_ts)) if since_ts else None
+    engine_uptime = int(max(0, time.time() - since_ts)) if since_ts else sup.get("uptime_s")
 
     native_summary = {
         "engine": native.get("engine"),
@@ -1790,6 +2114,8 @@ def collect_snapshot():
         "variant": VARIANT,
         "model_alias": MODEL_ALIAS,
         "engine_uptime_sec": engine_uptime,
+        "supervisor": sup,
+        "bootstrap": boot,
         "gpu": gpu,
         "host": host,
         "xolotl": xolotl,
@@ -1880,6 +2206,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if path_only == "/__proxy_health":
             self._send_json(200, {"ok": True})
             return
+        if path_only == "/api/panel/health":
+            sup = SUPERVISOR.status_dict()
+            boot = read_bootstrap_state()
+            self._send_json(200, {
+                "ok": True,
+                "panel": "online",
+                "engine_state": sup["state"],
+                "uptime_s": sup.get("uptime_s"),
+                "phase": boot.get("phase"),
+                "detail": sup.get("loading_detail") or boot.get("detail") or "",
+            })
+            return
         if path_only == "/metrics":
             self._send_json(403, {"error": "Metrics endpoint disabled"})
             return
@@ -1935,8 +2273,42 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
+        if self.command == "POST" and path_only == "/api/panel/engine/start":
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False})
+                return
+            res = SUPERVISOR.start()
+            self._send_json(200 if res.get("ok") else 409, res)
+            return
+        if self.command == "POST" and path_only == "/api/panel/engine/restart":
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False})
+                return
+            res = SUPERVISOR.restart()
+            self._send_json(200 if res.get("ok") else 409, res)
+            return
+        if self.command == "POST" and path_only == "/api/panel/engine/stop":
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False})
+                return
+            res = SUPERVISOR.stop()
+            self._send_json(200, res)
+            return
         if (path_only.startswith("/v1/") or path_only == "/props") and not self._is_authorized():
             self._send_json(401, {"error": {"code": 401, "message": "Invalid API Key"}})
+            return
+
+        sup = SUPERVISOR.status_dict()
+        if sup["state"] != "running":
+            self._send_json(503, {
+                "error": {
+                    "code": 503,
+                    "type": "engine_unavailable",
+                    "state": sup["state"],
+                    "detail": sup.get("loading_detail") or read_bootstrap_state().get("detail") or "",
+                    "message": f"Engine is {sup['state']}, please check Web Panel for progress.",
+                }
+            })
             return
 
         ln = int(self.headers.get("Content-Length") or 0)
@@ -1945,7 +2317,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body or self.command in ("POST", "PUT", "PATCH"):
             fwd["Content-Length"] = str(len(body))
 
-        conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
+        conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=3600)
         try:
             conn.request(self.command, self.path, body=body if body else None, headers=fwd)
             resp = conn.getresponse()
@@ -1958,8 +2330,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if is_stream:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
+                try:
+                    if conn.sock is not None:
+                        conn.sock.settimeout(15.0)
+                except Exception:
+                    pass
+                stream_t0 = time.time()
                 while True:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                    try:
+                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                    except (socket.timeout, TimeoutError):
+                        if time.time() - stream_t0 > 3600:
+                            break
+                        ka = b": keepalive\n\n"
+                        self.wfile.write(f"{len(ka):x}\r\n".encode("ascii") + ka + b"\r\n")
+                        self.wfile.flush()
+                        continue
                     if not chunk:
                         break
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
@@ -1975,6 +2361,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if data:
                     self.wfile.write(data)
                     self.wfile.flush()
+        except (ConnectionRefusedError, http.client.HTTPException, OSError) as exc:
+            try:
+                self._send_json(502, {"error": {"code": 502, "type": "backend_error", "message": str(exc)}})
+            except Exception:
+                pass
         finally:
             conn.close()
 
@@ -2063,9 +2454,25 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+def trigger_supervisor_start(port: int, api_key: str) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/panel/engine/start",
+        data=b"{}",
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def main() -> int:
     cfg = load_config()
     kill_existing_processes()
+    SUPERVISOR_SPEC_FILE.unlink(missing_ok=True)
+    write_bootstrap_state("starting_panel", "正在启动独立 Web 控制面与 Cloudflare 隧道...")
     gpu_info, cuda_ver = detect_gpu_and_cuda()
     log(f"GPU: {gpu_info} | CUDA: {cuda_ver}")
 
@@ -2074,8 +2481,14 @@ def main() -> int:
     port = int(cfg.get("port", 8000))
     backend_port = port + 1
 
+    start_proxy(port, backend_port, cfg["api_key"], variant, model_alias)
+    public_url = start_tunnel(cfg)
+    log(f"Control Plane & Web Panel LIVE: {public_url}")
+
     if variant == "xolotl-xq-v4-uncensored":
+        write_bootstrap_state("building_xolotl", "正在校验/编译 Xolotl ds41_generate (sm_120)...")
         install_xolotl()
+        write_bootstrap_state("downloading_model", "正在校验/下载 V4 模型与 Tokenizer...")
         model_dir = download_xolotl_v4(cfg)
         if bool(cfg.get("prepare_only", False)):
             res = {
@@ -2084,27 +2497,33 @@ def main() -> int:
                 "variant": variant,
                 "model_alias": model_alias,
                 "model_dir": str(model_dir),
+                "public_url": public_url,
                 "gpu_info": gpu_info,
             }
             print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
             return 0
+        write_bootstrap_state("preparing_engram", "正在准备 /dev/shm 103 GiB IQ4_NL Engram...")
         engram_dir = ensure_engram_dir(cfg)
-        start_xolotl_server(cfg, model_dir, engram_dir, backend_port)
+        build_xolotl_supervisor_spec(cfg, model_dir, engram_dir, backend_port)
     else:
+        write_bootstrap_state("downloading_model", f"正在校验/下载 {variant}...")
         llama_bin, lib_dir = install_llama_cpp(cuda_ver)
         first_shard, mmproj_path, hybrid_offload = stage_variant_weights(cfg)
-        start_llama_server(llama_bin, lib_dir, first_shard, mmproj_path, hybrid_offload, cfg, backend_port)
+        build_llama_supervisor_spec(llama_bin, lib_dir, first_shard, mmproj_path, hybrid_offload, cfg, backend_port)
 
-    start_proxy(port, backend_port, cfg["api_key"], variant, model_alias)
-    public_url = start_tunnel(cfg)
+    write_bootstrap_state("engine_loading", "引擎已在后台由控制面拉起加载，可在 Web 面板实时查看进度")
+    start_res = trigger_supervisor_start(port, cfg["api_key"])
+    log(f"Supervisor launched engine asynchronously: {start_res}")
+
     res = {
         "ok": True,
         "variant": variant,
         "model_alias": model_alias,
-        "ctx_size": int(cfg.get("ctx_size", 131072)),
+        "ctx_size": int(cfg.get("ctx_size", 1048576)),
         "public_url": public_url,
         "api_key": cfg["api_key"],
         "gpu_info": gpu_info,
+        "engine_state": start_res.get("state", "loading"),
     }
     print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
     return 0
