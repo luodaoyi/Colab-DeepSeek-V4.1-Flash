@@ -1,5 +1,10 @@
 {
-  "variant": "abiray-gsq-iq2xxs",
+  "variant": "xolotl-xq-v4-uncensored",
+  "engram_mode": "iq4nl-ram",
+  "engram_dir": "/content/drive/MyDrive/DeepSeek-V4.1-Flash/engram",
+  "arena_gib": 48,
+  "dspark": true,
+  "prepare_only": false,
   "custom_repo": "",
   "custom_quant": "IQ2_XXS",
   "model_alias": "DeepSeek-V4.1-Flash",

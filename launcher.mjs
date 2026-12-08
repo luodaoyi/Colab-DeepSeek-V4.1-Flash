@@ -50,6 +50,10 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (flags.ctx) merged.ctx_size = Number(flags.ctx);
   if (flags.vision !== undefined) merged.vision = String(flags.vision) !== 'false' && flags.vision !== false;
   if (flags['full-engram'] !== undefined) merged.full_engram = String(flags['full-engram']) !== 'false' && flags['full-engram'] !== false;
+  if (flags['engram-dir']) merged.engram_dir = String(flags['engram-dir']);
+  if (flags['arena-gib']) merged.arena_gib = Number(flags['arena-gib']);
+  if (flags.dspark !== undefined) merged.dspark = String(flags.dspark) !== 'false' && flags.dspark !== false;
+  if (flags['prepare-only'] !== undefined) merged.prepare_only = String(flags['prepare-only']) !== 'false' && flags['prepare-only'] !== false;
   if (flags.tunnel) merged.tunnel = String(flags.tunnel);
   if (flags.port) merged.port = Number(flags.port);
   if (flags['api-key']) merged.api_key = String(flags['api-key']);
@@ -59,7 +63,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (flags['wait-minutes']) merged.wait_minutes = Number(flags['wait-minutes']);
 
   merged.accelerator = 'G4';
-  if (!merged.variant) merged.variant = 'abiray-gsq-iq2xxs';
+  if (!merged.variant) merged.variant = 'xolotl-xq-v4-uncensored';
   if (!merged.ctx_size) merged.ctx_size = 131072;
   return merged;
 }
@@ -120,6 +124,7 @@ async function cmdStart(flags) {
     conn: rt.connectionInfo,
     bootstrapSource,
     configObj: cfg,
+    timeoutMs: 3600_000,
   });
 
   const state = {
@@ -129,13 +134,18 @@ async function cmdStart(flags) {
     accelerator: cfg.accelerator,
     variant: result.variant,
     model_alias: result.model_alias,
-    ctx_size: result.ctx_size,
-    public_url: result.public_url,
-    api_key: result.api_key,
+    ctx_size: result.ctx_size || cfg.ctx_size,
+    prepared: Boolean(result.prepared),
+    public_url: result.public_url || '',
+    api_key: result.api_key || '',
     gpu_info: result.gpu_info,
   };
   fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
-  console.log(`\n部署完成！API Base: ${state.public_url}/v1 | Key: ${state.api_key}`);
+  if (result.prepared) {
+    console.log(`\n本地预拉取/编译完成！模型目录: ${result.model_dir}`);
+  } else {
+    console.log(`\n部署完成！API Base: ${state.public_url}/v1 | Key: ${state.api_key}`);
+  }
 }
 
 async function cmdStatus() {

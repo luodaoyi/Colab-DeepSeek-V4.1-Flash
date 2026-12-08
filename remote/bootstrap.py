@@ -19,7 +19,9 @@ from typing import Any
 
 RESULT_PREFIX = "__COLAB_DS41_RESULT__="
 LLAMA_ROOT = Path("/opt/llama.cpp")
+XOLOTL_ROOT = Path("/opt/xolotl")
 MODEL_ROOT = Path("/content/fast_deepseek")
+DEFAULT_ENGRAM_DIR = "/content/drive/MyDrive/DeepSeek-V4.1-Flash/engram"
 SERVER_LOG = Path("/tmp/ds41_server.log")
 PROXY_SCRIPT = Path("/tmp/colab_ds41_proxy.py")
 PROXY_LOG = Path("/tmp/ds41_proxy.log")
@@ -28,14 +30,36 @@ CLOUDFLARED_BIN = Path("/usr/local/bin/cloudflared")
 NGROK_BIN = Path("/usr/local/bin/ngrok")
 
 VARIANTS: dict[str, dict[str, Any]] = {
+    "xolotl-xq-v4-uncensored": {
+        "engine": "xolotl",
+        "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+        "parts": [f"v4/V41-XQ-1017-v4.gguf.part-{i:02d}-of-16" for i in range(1, 17)],
+        "extra_files": [
+            "v4/reassemble.sh",
+            "v4/SHA256SUMS",
+            "v4/rank-1017-v4.bin",
+            "v4/V41-XQ-1017-v4.gguf.experts.json",
+        ],
+        "dspark_file": "V41-MTP-Vision-1017.Q2_K.gguf",
+        "engram_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "engram_files": [
+            "model-00047-of-00048.safetensors",
+            "model-00048-of-00048.safetensors",
+            "model.safetensors.index.json",
+            "config.json",
+        ],
+        "full_engram_supported": True,
+    },
     "abiray-gsq-iq2xxs": {
+        "engine": "llama.cpp",
         "repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF",
         "hf_prefix": "",
         "shards": [
-            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf",
-            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00004.gguf",
-            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00004.gguf",
-            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00004.gguf",
+            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf",
+            "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf",
         ],
         "mmproj_file": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf",
         "hybrid_offload": True,
@@ -101,7 +125,7 @@ def download_file(url: str, dest: Path) -> None:
 
 
 def kill_existing_processes() -> None:
-    for pat in ("llama-server", "colab_ds41_proxy.py", "cloudflared tunnel", "ngrok http"):
+    for pat in ("ds41_generate", "serve_ds41.py", "llama-server", "colab_ds41_proxy.py", "cloudflared tunnel", "ngrok http"):
         subprocess.run(["pkill", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
 
@@ -344,27 +368,607 @@ def start_llama_server(
     raise TimeoutError("Timed out waiting for llama-server /health")
 
 
+def run_aria2(entries: list[str], hf_token: str = "", label: str = "files") -> None:
+    if not entries:
+        return
+    ensure_aria2()
+    dl_list = Path("/tmp/ds41_aria2.txt")
+    dl_list.write_text("".join(entries), encoding="utf-8")
+    cmd = [
+        "aria2c",
+        "-i", str(dl_list),
+        "-j", "4",
+        "-x", "16",
+        "-s", "16",
+        "-k", "16M",
+        "--file-allocation=none",
+        "--continue=true",
+        "--console-log-level=warn",
+        "--summary-interval=15",
+    ]
+    if hf_token:
+        cmd.extend(["--header", f"Authorization: Bearer {hf_token}"])
+    log(f"Downloading {len(entries)} {label} via aria2c...")
+    t0 = time.time()
+    subprocess.run(cmd, check=True)
+    log(f"Downloaded {label} in {time.time() - t0:.1f}s.")
+
+
+def detect_cuda_arch() -> str:
+    res = run_cmd(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], check=False)
+    cap = (res.stdout or "").strip().splitlines()[0].strip() if res.returncode == 0 and res.stdout.strip() else ""
+    m = re.match(r"^(\d+)\.(\d+)$", cap)
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
+    return "89"
+
+
+def patch_xolotl_engram_iq4nl() -> bool:
+    cpp = XOLOTL_ROOT / "tools" / "v41" / "engine" / "ds41_engram.cpp"
+    if not cpp.exists():
+        return False
+    text = cpp.read_text(encoding="utf-8")
+    marker = "if (ggufs.empty() || !open_gguf(ggufs, err)) return false;"
+    if marker in text:
+        return False
+    pattern = re.compile(r"if\s*\(q6k\)\s*\{\s*\n(\s*)if\s*\(!open_q6k\(dirs,\s*err\)\)\s*return\s+false;", re.MULTILINE)
+    m = pattern.search(text)
+    if not m:
+        return False
+    indent = m.group(1)
+    replacement = f"if (q6k) {{\n{indent}if (!open_q6k(dirs, err)) {{\n{indent}    {marker}\n{indent}}}"
+    new_text = text[:m.start()] + replacement + text[m.end():]
+    cpp.write_text(new_text, encoding="utf-8")
+    log("Patched ds41_engram.cpp to fall back from open_q6k to open_gguf for IQ4_NL per_layer_token_embd.")
+    return True
+
+
+def install_xolotl() -> Path:
+    exe = XOLOTL_ROOT / "build-xolotl" / "ds41_generate"
+    if exe.exists() and os.access(exe, os.X_OK):
+        if patch_xolotl_engram_iq4nl():
+            log("Rebuilding ds41_generate incrementally after engram patch...")
+            subprocess.run(["ninja", "-C", "build-xolotl", "ds41_generate"], cwd=str(XOLOTL_ROOT), check=True)
+        else:
+            log(f"Using cached Xolotl engine at {exe}")
+        return exe
+
+    if not (XOLOTL_ROOT / ".git").exists():
+        shutil.rmtree(XOLOTL_ROOT, ignore_errors=True)
+        log("Cloning Indras-Mirror/Xolotl...")
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/Indras-Mirror/Xolotl.git", str(XOLOTL_ROOT)], check=True)
+
+    patch_xolotl_engram_iq4nl()
+
+    llama_dir = XOLOTL_ROOT / "third_party" / "llama.cpp"
+    if not llama_dir.exists():
+        log("Fetching Xolotl llama.cpp dependency...")
+        subprocess.run(["bash", "tools/xolotl/fetch-llama.sh"], cwd=str(XOLOTL_ROOT), check=True)
+
+    arch = detect_cuda_arch()
+    candidates = [arch] if arch == "89" else [arch, "89"]
+    last_err: Exception | None = None
+    for target_arch in candidates:
+        build_dir = XOLOTL_ROOT / "build-xolotl"
+        shutil.rmtree(build_dir, ignore_errors=True)
+        log(f"Building Xolotl ds41_generate (CMAKE_CUDA_ARCHITECTURES={target_arch})...")
+        try:
+            subprocess.run(
+                [
+                    "cmake", "-S", ".", "-B", "build-xolotl", "-G", "Ninja",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DSTRATA_ENABLE_CUDA=ON",
+                    "-DSTRATA_GGML_CUDA=ON",
+                    "-DSTRATA_MMQ_KQUANTS=ON",
+                    f"-DCMAKE_CUDA_ARCHITECTURES={target_arch}",
+                    f"-DSTRATA_GGML_DIR={llama_dir}",
+                    "-DSTRATA_DSV41_FQ_OP=ON",
+                    "-DSTRATA_DSV41_HC_MIX=ON",
+                ],
+                cwd=str(XOLOTL_ROOT),
+                check=True,
+            )
+            subprocess.run(["ninja", "-C", "build-xolotl", "ds41_generate"], cwd=str(XOLOTL_ROOT), check=True)
+            if exe.exists():
+                exe.chmod(0o755)
+                log(f"Built Xolotl ds41_generate at {exe}")
+                return exe
+        except Exception as exc:
+            last_err = exc
+            log(f"Xolotl build failed for arch={target_arch}: {exc}")
+
+    raise RuntimeError(f"Failed to build Xolotl ds41_generate: {last_err}")
+
+
+def download_xolotl_v4(cfg: dict[str, Any]) -> Path:
+    spec = VARIANTS["xolotl-xq-v4-uncensored"]
+    repo = spec["repo"]
+    hf_token = str(cfg.get("hf_token", "")).strip()
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
+    model_dir = MODEL_ROOT / "xolotl-xq-v4-uncensored"
+    v4_dir = model_dir / "v4"
+    tok_dir = model_dir / "tokenizer"
+    v4_dir.mkdir(parents=True, exist_ok=True)
+    tok_dir.mkdir(parents=True, exist_ok=True)
+
+    joined = v4_dir / "V41-XQ-1017-v4.gguf"
+    dl_entries: list[str] = []
+
+    if not (joined.exists() and joined.stat().st_size > 100 * 1024 ** 3):
+        for rel in [*spec["parts"], *spec["extra_files"]]:
+            dst = model_dir / rel
+            if dst.exists() and dst.stat().st_size > 0:
+                continue
+            url = f"https://huggingface.co/{repo}/resolve/main/{rel}"
+            dl_entries.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
+    else:
+        for rel in spec["extra_files"]:
+            dst = model_dir / rel
+            if dst.exists() and dst.stat().st_size > 0:
+                continue
+            url = f"https://huggingface.co/{repo}/resolve/main/{rel}"
+            dl_entries.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
+        log(f"Model ready: {joined} ({joined.stat().st_size / (1024 ** 3):.2f} GiB)")
+
+    tree = http_get_json(f"https://huggingface.co/api/models/{repo}/tree/main/tokenizer", headers=headers, timeout=30)
+    for item in tree:
+        rel = str(item.get("path", ""))
+        if not rel or item.get("type") != "file":
+            continue
+        dst = model_dir / rel
+        if dst.exists() and dst.stat().st_size > 0:
+            continue
+        url = f"https://huggingface.co/{repo}/resolve/main/{rel}"
+        dl_entries.append(f"{url}\n  dir={dst.parent}\n  out={dst.name}\n")
+
+    if cfg.get("dspark", True) and spec.get("dspark_file"):
+        dfile = spec["dspark_file"]
+        ddst = model_dir / dfile
+        if not (ddst.exists() and ddst.stat().st_size > 1024 * 1024):
+            url = f"https://huggingface.co/{repo}/resolve/main/{dfile}"
+            dl_entries.append(f"{url}\n  dir={model_dir}\n  out={dfile}\n")
+
+    run_aria2(dl_entries, hf_token=hf_token, label="Xolotl XQ-V4 model & tokenizer")
+
+    if not (joined.exists() and joined.stat().st_size > 100 * 1024 ** 3):
+        log("Reassembling V41-XQ-1017-v4.gguf (--delete-parts)...")
+        subprocess.run(["bash", str(v4_dir / "reassemble.sh"), str(v4_dir), "--delete-parts"], check=True)
+
+    return model_dir
+
+
+ENGRAM_HTTPFS_SOURCE = r'''#!/usr/bin/env python3
+"""Read-only HTTP-Range FUSE filesystem for full 203 GB DeepSeek-V4.1-Flash FP8 Engram tables."""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import sys
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+
+import urllib3
+from fuse import FUSE, FuseOSError, LoggingMixIn, Operations
+
+BLOCK_SIZE = 65536
+MAX_CACHE_BLOCKS = 32768  # ~2 GiB LRU cache
+
+
+class RemoteFile:
+    def __init__(self, orig_url: str, hf_token: str, http: urllib3.PoolManager) -> None:
+        self.orig_url = orig_url
+        self.hf_token = hf_token
+        self.http = http
+        self.lock = threading.Lock()
+        self.resolved_url = orig_url
+        self.size = 0
+        self._resolve()
+
+    def _headers(self, for_hf: bool) -> dict[str, str]:
+        h = {"User-Agent": "colab-engram-httpfs/1.0"}
+        if for_hf and self.hf_token:
+            h["Authorization"] = f"Bearer {self.hf_token}"
+        return h
+
+    def _resolve(self) -> None:
+        resp = self.http.request("HEAD", self.orig_url, headers=self._headers(True), redirect=True, timeout=30.0)
+        if resp.status >= 400:
+            raise RuntimeError(f"HEAD {self.orig_url} failed: HTTP {resp.status}")
+        self.resolved_url = resp.geturl() or self.orig_url
+        cl = resp.headers.get("Content-Length")
+        if not cl:
+            raise RuntimeError(f"HEAD {self.orig_url} missing Content-Length")
+        self.size = int(cl)
+
+    def fetch_block(self, block_idx: int) -> bytes:
+        start = block_idx * BLOCK_SIZE
+        if start >= self.size:
+            return b""
+        end = min(self.size - 1, start + BLOCK_SIZE - 1)
+        range_hdr = f"bytes={start}-{end}"
+        for attempt in range(4):
+            url = self.resolved_url
+            is_hf = "huggingface.co" in url
+            hdrs = self._headers(is_hf)
+            hdrs["Range"] = range_hdr
+            resp = self.http.request("GET", url, headers=hdrs, redirect=True, timeout=30.0)
+            if resp.status in (200, 206):
+                return resp.data
+            if resp.status in (401, 403, 410) and attempt < 3:
+                with self.lock:
+                    self._resolve()
+                continue
+            time.sleep(0.2 * (attempt + 1))
+        raise FuseOSError(errno.EIO)
+
+
+class EngramHttpFS(LoggingMixIn, Operations):
+    def __init__(self, meta_dir: Path, hf_token: str, repo: str, large_files: list[str]) -> None:
+        self.meta_dir = meta_dir
+        self.http = urllib3.PoolManager(
+            num_pools=8,
+            maxsize=32,
+            retries=urllib3.Retry(total=4, backoff_factor=0.25, status_forcelist=[429, 500, 502, 503, 504]),
+        )
+        self.remote_files: dict[str, RemoteFile] = {}
+        for fname in large_files:
+            url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+            self.remote_files[f"/{fname}"] = RemoteFile(url, hf_token, self.http)
+        self.local_files: dict[str, Path] = {}
+        for p in meta_dir.iterdir():
+            if p.is_file():
+                self.local_files[f"/{p.name}"] = p
+        self.cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self.cache_lock = threading.Lock()
+        self.inflight: dict[tuple[str, int], threading.Event] = {}
+
+    def getattr(self, path: str, fh=None):
+        if path == "/":
+            return {"st_mode": stat.S_IFDIR | 0o555, "st_nlink": 2}
+        if path in self.local_files:
+            st = self.local_files[path].stat()
+            return {"st_mode": stat.S_IFREG | 0o444, "st_nlink": 1, "st_size": st.st_size, "st_mtime": st.st_mtime}
+        if path in self.remote_files:
+            return {"st_mode": stat.S_IFREG | 0o444, "st_nlink": 1, "st_size": self.remote_files[path].size}
+        raise FuseOSError(errno.ENOENT)
+
+    def readdir(self, path: str, fh):
+        if path != "/":
+            raise FuseOSError(errno.ENOENT)
+        entries = [".", ".."]
+        entries.extend(k.lstrip("/") for k in self.local_files)
+        entries.extend(k.lstrip("/") for k in self.remote_files)
+        return entries
+
+    def open(self, path: str, flags):
+        if path not in self.local_files and path not in self.remote_files:
+            raise FuseOSError(errno.ENOENT)
+        if (flags & os.O_ACCMODE) != os.O_RDONLY:
+            raise FuseOSError(errno.EACCES)
+        return 0
+
+    def _read_block(self, path: str, block_idx: int) -> bytes:
+        key = (path, block_idx)
+        while True:
+            with self.cache_lock:
+                cached = self.cache.get(key)
+                if cached is not None:
+                    self.cache.move_to_end(key)
+                    return cached
+                ev = self.inflight.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    self.inflight[key] = ev
+                    owner = True
+                    break
+                owner = False
+            ev.wait(timeout=30.0)
+
+        if owner:
+            try:
+                data = self.remote_files[path].fetch_block(block_idx)
+                with self.cache_lock:
+                    self.cache[key] = data
+                    self.cache.move_to_end(key)
+                    while len(self.cache) > MAX_CACHE_BLOCKS:
+                        self.cache.popitem(last=False)
+                return data
+            finally:
+                with self.cache_lock:
+                    done_ev = self.inflight.pop(key, None)
+                    if done_ev is not None:
+                        done_ev.set()
+        return b""
+
+    def read(self, path: str, size: int, offset: int, fh) -> bytes:
+        if path in self.local_files:
+            with open(self.local_files[path], "rb") as f:
+                f.seek(offset)
+                return f.read(size)
+        rf = self.remote_files.get(path)
+        if rf is None:
+            raise FuseOSError(errno.ENOENT)
+        if offset >= rf.size or size <= 0:
+            return b""
+        end = min(rf.size, offset + size)
+        out = bytearray()
+        cur = offset
+        while cur < end:
+            bidx = cur // BLOCK_SIZE
+            boff = cur % BLOCK_SIZE
+            blk = self._read_block(path, bidx)
+            if not blk:
+                break
+            take = min(end - cur, len(blk) - boff)
+            if take <= 0:
+                break
+            out.extend(blk[boff:boff + take])
+            cur += take
+        return bytes(out)
+
+
+if __name__ == "__main__":
+    mountpoint = sys.argv[1]
+    meta_dir = Path(sys.argv[2])
+    repo = sys.argv[3]
+    hf_token = os.environ.get("HF_TOKEN", "")
+    large_files = ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]
+    FUSE(EngramHttpFS(meta_dir, hf_token, repo, large_files), mountpoint, nothreads=False, foreground=False, ro=True)
+'''
+
+
+def _engram_mount_healthy(mount_dir: Path) -> bool:
+    if not os.path.ismount(mount_dir):
+        return False
+    probe = mount_dir / "model-00047-of-00048.safetensors"
+    try:
+        return probe.exists() and probe.stat().st_size > 50 * 1024 ** 3
+    except Exception:
+        return False
+
+
+def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
+    spec = VARIANTS["xolotl-xq-v4-uncensored"]
+    engram_mode = str(cfg.get("engram_mode", "iq4nl-ram")).strip().lower() or "iq4nl-ram"
+    hf_token = str(cfg.get("hf_token", "")).strip()
+    repo = spec["engram_repo"]
+
+    if engram_mode == "iq4nl-ram":
+        httpfs_mount = Path("/content/engram_hf_fs")
+        if os.path.ismount(httpfs_mount):
+            subprocess.run(["fusermount", "-u", "-z", str(httpfs_mount)], check=False)
+
+        shm_dir = Path("/dev/shm")
+        shm_total = shutil.disk_usage(shm_dir).total
+        if shm_total < 108 * 1024 ** 3:
+            log("Expanding /dev/shm to 112G for RAM-resident 103 GiB IQ4_NL Engram...")
+            subprocess.run(["mount", "-o", "remount,size=112G", str(shm_dir)], check=True)
+            shm_total = shutil.disk_usage(shm_dir).total
+            if shm_total < 108 * 1024 ** 3:
+                raise RuntimeError(f"/dev/shm remount size too small: {shm_total / (1024 ** 3):.1f} GiB")
+
+        engram_file = shm_dir / "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
+        if engram_file.exists() and engram_file.stat().st_size > 100 * 1024 ** 3:
+            log(f"RAM Engram ready: {engram_file} ({engram_file.stat().st_size / (1024 ** 3):.2f} GiB)")
+            return engram_file
+
+        url = "https://huggingface.co/Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF/resolve/main/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
+        run_aria2(
+            [f"{url}\n  dir={shm_dir}\n  out={engram_file.name}\n"],
+            hf_token=hf_token,
+            label="IQ4_NL Full Engram (103 GiB -> /dev/shm)",
+        )
+        return engram_file
+
+    if engram_mode == "hf-httpfs":
+        mount_dir = Path("/content/engram_hf_fs")
+        if _engram_mount_healthy(mount_dir):
+            log(f"Reusing healthy HTTP-Range Engram FUSE mount at {mount_dir}")
+            return mount_dir
+
+        if os.path.ismount(mount_dir):
+            subprocess.run(["fusermount", "-u", "-z", str(mount_dir)], check=False)
+
+        meta_dir = Path("/tmp/engram_meta")
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("model.safetensors.index.json", "config.json"):
+            dst = meta_dir / fname
+            if not (dst.exists() and dst.stat().st_size > 0):
+                url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+                log(f"Fetching Engram metadata {fname}...")
+                download_file(url, dst)
+
+        if not shutil.which("fusermount"):
+            log("Installing fuse + libfuse2...")
+            subprocess.run(
+                ["bash", "-lc", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse libfuse2"],
+                check=True,
+            )
+        try:
+            subprocess.run([sys.executable, "-c", "import fuse, urllib3"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            log("Installing fusepy + urllib3...")
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "fusepy", "urllib3"], check=True)
+
+        mount_dir.mkdir(parents=True, exist_ok=True)
+        fs_script = Path("/tmp/colab_engram_httpfs.py")
+        fs_script.write_text(ENGRAM_HTTPFS_SOURCE, encoding="utf-8")
+        fs_script.chmod(0o755)
+
+        env = os.environ.copy()
+        if hf_token:
+            env["HF_TOKEN"] = hf_token
+        log_f = open("/tmp/engram_httpfs.log", "w", encoding="utf-8")
+        log(f"Mounting 203 GB FP8 Engram via HTTP-Range FUSE at {mount_dir}...")
+        subprocess.run(
+            [sys.executable, str(fs_script), str(mount_dir), str(meta_dir), repo],
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            check=True,
+        )
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if _engram_mount_healthy(mount_dir):
+                s47 = (mount_dir / "model-00047-of-00048.safetensors").stat().st_size / (1024 ** 3)
+                s48 = (mount_dir / "model-00048-of-00048.safetensors").stat().st_size / (1024 ** 3)
+                with open(mount_dir / "model-00047-of-00048.safetensors", "rb") as f:
+                    hdr = f.read(8)
+                if len(hdr) == 8:
+                    log(f"Engram HTTP-FUSE ready: shard47={s47:.2f} GiB, shard48={s48:.2f} GiB")
+                    return mount_dir
+            time.sleep(0.5)
+        tail = Path("/tmp/engram_httpfs.log").read_text(errors="replace")[-1000:]
+        raise RuntimeError(f"Timed out waiting for Engram HTTP-FUSE mount:\n{tail}")
+
+    engram_dir = Path(str(cfg.get("engram_dir") or DEFAULT_ENGRAM_DIR).strip() or DEFAULT_ENGRAM_DIR)
+    engram_str = str(engram_dir)
+    if engram_str.startswith("/content/drive"):
+        drive_root = Path("/content/drive")
+        mydrive = drive_root / "MyDrive"
+        if not (os.path.ismount(drive_root) or os.path.ismount(mydrive)):
+            raise RuntimeError(
+                "Google Drive is not mounted at /content/drive. "
+                "Use engram_mode='hf-httpfs' or mount Google Drive first."
+            )
+
+    engram_dir.mkdir(parents=True, exist_ok=True)
+    free_gib = shutil.disk_usage(engram_dir).free / (1024 ** 3)
+    existing_engram = all((engram_dir / f).exists() and (engram_dir / f).stat().st_size > 0 for f in spec["engram_files"])
+    if not existing_engram and free_gib < 210:
+        raise RuntimeError(f"Insufficient free space at {engram_dir} ({free_gib:.1f} GiB free, need >= 210 GiB for full Engram).")
+
+    dl_entries: list[str] = []
+    for fname in spec["engram_files"]:
+        dst = engram_dir / fname
+        if dst.exists() and dst.stat().st_size > 0:
+            continue
+        url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+        dl_entries.append(f"{url}\n  dir={engram_dir}\n  out={fname}\n")
+    run_aria2(dl_entries, hf_token=hf_token, label="Full FP8 Engram tables (203 GB)")
+    return engram_dir
+
+
+def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> subprocess.Popen[str]:
+    ctx_size = int(cfg.get("ctx_size", 131072))
+    alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
+    avail_ram_gib = 170
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                avail_ram_gib = max(48, int(int(line.split()[1]) / (1024 * 1024)))
+                break
+    except Exception:
+        pass
+    req_arena = int(cfg.get("arena_gib", 48) or 48)
+    arena_gib = max(32, min(req_arena, int(avail_ram_gib * 0.72)))
+
+    v4_dir = model_dir / "v4"
+    server_cfg_path = Path("/tmp/xolotl_ds41.json")
+    env_map: dict[str, str] = {
+        "STRATA_NO_SCOPE": "1",
+        "STRATA_NO_LARGEPAGES": "1",
+        "STRATA_DENSE_REQUANT": "",
+        "STRATA_ATTN_F16_GATHER": "1",
+        "STRATA_ENGRAM_THREADS": "16",
+    }
+    if cfg.get("dspark", True):
+        dspark_path = model_dir / "V41-MTP-Vision-1017.Q2_K.gguf"
+        if dspark_path.exists():
+            env_map["STRATA_SERVE_DSPARK"] = str(dspark_path)
+
+    xolotl_cfg = {
+        "exe": str(XOLOTL_ROOT / "tools" / "v41" / "serve" / "ds41-engine.sh"),
+        "cwd": str(XOLOTL_ROOT),
+        "args": [
+            "-m", str(v4_dir / "V41-XQ-1017-v4.gguf"),
+            "--backend", "cuda",
+            "--experts", "gpu",
+            "--engram", str(engram_dir),
+            "--rank", str(v4_dir / "rank-1017-v4.bin"),
+            "--ctx", str(ctx_size),
+            "--stop", "1",
+            "--arena-adapt",
+            "--kv-fp4",
+            "--route-bias", "0.5",
+            "--route-bias-file", "0.3",
+            "--arena-gib", str(arena_gib),
+            "--prompt-batch", "12288",
+        ],
+        "tokenizer": str(model_dir / "tokenizer"),
+        "model_name": alias,
+        "log": str(SERVER_LOG),
+        "port": backend_port,
+        "gpu": 0,
+        "sampling": {"temperature": 1, "top_p": 0.95},
+        "env": env_map,
+    }
+    server_cfg_path.write_text(json.dumps(xolotl_cfg, indent=2), encoding="utf-8")
+
+    log(f"Starting Xolotl serve_ds41 (ctx={ctx_size}, arena_gib={arena_gib}, dspark={bool(env_map.get('STRATA_SERVE_DSPARK'))})...")
+    log_f = open(SERVER_LOG, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-u",
+            str(XOLOTL_ROOT / "tools" / "v41" / "serve" / "serve_ds41.py"),
+            "--engine", "strata",
+            "--config", str(server_cfg_path),
+            "--host", "127.0.0.1",
+            "--port", str(backend_port),
+            "--no-api-key",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = "\n".join(SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
+            raise RuntimeError(f"Xolotl serve_ds41 exited early (code={proc.returncode}):\n{tail}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{backend_port}/v1/models", timeout=2) as resp:
+                if resp.status == 200:
+                    log("Xolotl serve_ds41 is ready.")
+                    return proc
+        except Exception:
+            pass
+        time.sleep(2.5)
+    raise TimeoutError("Timed out waiting for Xolotl /v1/models")
+
+
 PROXY_SOURCE = r'''#!/usr/bin/env python3
-"""Authenticated proxy + SSE monitor dashboard for DeepSeek-V4.1-Flash on Colab G4."""
+"""Authenticated proxy + rich SSE telemetry dashboard for DeepSeek-V4.1-Flash on Colab G4."""
 
 import hashlib
 import hmac
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 LISTEN_PORT = int(sys.argv[1])
 BACKEND_PORT = int(sys.argv[2])
 API_KEY = os.environ.get("COLAB_DS41_API_KEY", "")
-VARIANT = os.environ.get("COLAB_DS41_VARIANT", "abiray-gsq-iq2xxs")
+VARIANT = os.environ.get("COLAB_DS41_VARIANT", "xolotl-xq-v4-uncensored")
 MODEL_ALIAS = os.environ.get("COLAB_DS41_MODEL_ALIAS", "DeepSeek-V4.1-Flash")
 SERVER_LOG = Path("/tmp/ds41_server.log")
+START_TS = time.time()
 COOKIE_NAME = "colab_ds41_auth"
 SESSION_TOKEN = (
     hmac.new(API_KEY.encode("utf-8"), b"colab-ds41-session", hashlib.sha256).hexdigest()
@@ -376,118 +980,579 @@ HOP_HEADERS = {
     "te", "trailers", "transfer-encoding", "upgrade", "host",
 }
 
+STATE_LOCK = threading.Lock()
+REQ_SEQ = 0
+ACTIVE_REQUESTS = {}
+RECENT_REQUESTS = deque(maxlen=50)
+HISTORY_SERIES = deque(maxlen=60)
+LAST_SAMPLE_TS = 0.0
+LAST_DECODE_TPS = 0.0
+
 PANEL_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Colab DeepSeek-V4.1-Flash 实时监控台</title>
+<title>DeepSeek-V4.1-Flash 实时推理监控台</title>
 <style>
-  :root, :root[data-theme="dark"] { --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047; --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --err:#f87171; --bar:#1e293b; --in:#090d14; }
-  :root[data-theme="light"] { --bg:#f4f7fb; --card:#ffffff; --card2:#f8fafc; --bd:#dbe3ef; --tx:#0f172a; --mut:#64748b; --acc:#0284c7; --ok:#059669; --err:#dc2626; --bar:#e2e8f0; --in:#ffffff; }
+  :root, :root[data-theme="dark"] {
+    --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047; --grid:#1e293b;
+    --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --purp:#a78bfa;
+    --log-tx:#cbd5e1; --bar-bg:#1e293b; --input-bg:#090d14;
+    --active-bg:#172554; --active-bd:#1d4ed8;
+    --badge-bg:#102a43; --badge-bd:#1e4976;
+    --badge-ok-bg:#064e3b; --badge-ok-bd:#047857;
+    --badge-purp-bg:#2e1065; --badge-purp-bd:#5b21b6;
+    --shadow:0 2px 10px rgba(0,0,0,.32);
+  }
+  :root[data-theme="light"] {
+    --bg:#f4f7fb; --card:#ffffff; --card2:#f8fafc; --bd:#dbe3ef; --grid:#e2e8f0;
+    --tx:#0f172a; --mut:#64748b; --acc:#0284c7; --ok:#059669; --warn:#d97706; --err:#dc2626; --purp:#7c3aed;
+    --log-tx:#334155; --bar-bg:#e2e8f0; --input-bg:#ffffff;
+    --active-bg:#eff6ff; --active-bd:#93c5fd;
+    --badge-bg:#e0f2fe; --badge-bd:#bae6fd;
+    --badge-ok-bg:#d1fae5; --badge-ok-bd:#a7f3d0;
+    --badge-purp-bg:#ede9fe; --badge-purp-bd:#ddd6fe;
+    --shadow:0 1px 4px rgba(15,23,42,.06);
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; font-variant-numeric:tabular-nums; background:var(--bg); color:var(--tx); }
-  .wrap { max-width:1280px; margin:0 auto; padding:18px; }
-  .top { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
-  .btn, select { background:var(--card2); color:var(--tx); border:1px solid var(--bd); padding:6px 12px; border-radius:8px; font-size:12.5px; cursor:pointer; }
-  .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; }
-  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; margin-bottom:12px; }
-  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:14px 16px; }
-  .k { color:var(--mut); font-size:12px; margin-bottom:4px; }
-  .v { font-size:20px; font-weight:700; }
-  .sub { color:var(--mut); font-size:12px; margin-top:6px; }
-  .bar { height:6px; background:var(--bar); border-radius:4px; overflow:hidden; margin-top:6px; }
-  .bar > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .3s; }
-  pre { margin:0; max-height:360px; overflow:auto; font-size:11.5px; color:var(--mut); white-space:pre-wrap; word-break:break-all; }
-  .login { max-width:400px; margin:14vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; }
-  input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--in); color:var(--tx); font-size:14px; margin:12px 0; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; font-variant-numeric:tabular-nums; background:var(--bg); color:var(--tx); }
+  .wrap { max-width:1460px; margin:0 auto; padding:16px 20px 28px; }
+  .topbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+  .title-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); display:inline-block; }
+  h1 { font-size:19px; margin:0; font-weight:700; letter-spacing:-.01em; }
+  .badge { font-size:11.5px; padding:3px 9px; border-radius:999px; background:var(--badge-bg); border:1px solid var(--badge-bd); color:var(--acc); font-weight:600; }
+  .badge.ok { background:var(--badge-ok-bg); border-color:var(--badge-ok-bd); color:var(--ok); }
+  .badge.purp { background:var(--badge-purp-bg); border-color:var(--badge-purp-bd); color:var(--purp); }
+  .controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .btn, select, input[type=text] { background:var(--card2); color:var(--tx); border:1px solid var(--bd); padding:6px 11px; border-radius:8px; font-size:12.5px; cursor:pointer; }
+  input[type=text] { cursor:text; background:var(--input-bg); }
+  .btn:hover { border-color:var(--acc); }
+  .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; font-weight:600; }
+  .btn-pri:hover { background:#0369a1; }
+  .btn:disabled { opacity:.55; cursor:not-allowed; }
+  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(275px,1fr)); gap:12px; margin-bottom:12px; }
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:12px; margin-bottom:12px; }
+  .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; margin-bottom:12px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:13px 15px; box-shadow:var(--shadow); }
+  .lbl { font-size:12px; color:var(--mut); margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .val-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+  .val { font-size:21px; font-weight:700; line-height:1.2; }
+  .val-pct { font-size:13px; font-weight:600; color:var(--mut); }
+  .sub { font-size:12px; color:var(--mut); margin-top:6px; line-height:1.45; }
+  .bar { height:7px; background:var(--bar-bg); border-radius:4px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .35s; }
+  .kpi-wrap { background:var(--card); border:1px solid var(--bd); border-radius:12px; margin-bottom:12px; overflow:hidden; box-shadow:var(--shadow); }
+  .kpi-table { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); }
+  .kpi-cell { padding:11px 14px; border-right:1px solid var(--bd); border-bottom:1px solid var(--bd); }
+  .kpi-cell .k { font-size:11.5px; color:var(--mut); margin-bottom:4px; }
+  .kpi-cell .v { font-size:17px; font-weight:700; }
+  .kpi-cell .d { font-size:11px; color:var(--mut); margin-top:2px; }
+  .active-bar { background:var(--active-bg); border:1px solid var(--active-bd); border-radius:10px; padding:10px 14px; margin-bottom:12px; font-size:13px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .pill-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .pill { font-size:11.5px; padding:3px 8px; border-radius:6px; background:var(--card2); border:1px solid var(--bd); color:var(--tx); }
+  .tabs { display:flex; align-items:center; gap:6px; margin-bottom:10px; flex-wrap:wrap; }
+  .tab { background:var(--card2); border:1px solid var(--bd); color:var(--mut); padding:5px 12px; border-radius:7px; font-size:12px; cursor:pointer; }
+  .tab.on { background:var(--badge-bg); border-color:var(--badge-bd); color:var(--acc); font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--bd); white-space:nowrap; }
+  th { color:var(--mut); font-weight:600; font-size:11.5px; background:var(--card); position:sticky; top:0; }
+  .scroll { max-height:310px; overflow:auto; }
+  pre { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11.5px; line-height:1.45; color:var(--log-tx); max-height:320px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .login-box { max-width:420px; margin:12vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; box-shadow:var(--shadow); }
+  .login-box input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--input-bg); color:var(--tx); font-size:14px; margin:12px 0; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .acc { color:var(--acc); }
   .hide { display:none !important; }
-  .ok { color:var(--ok); } .err { color:var(--err); } .acc { color:var(--acc); }
+  .tier-row { display:flex; align-items:center; gap:8px; margin:7px 0; font-size:12px; }
+  .tier-lbl { width:92px; color:var(--mut); }
+  .tier-track { flex:1; height:8px; background:var(--bar-bg); border-radius:4px; overflow:hidden; }
+  .tier-fill { height:100%; border-radius:4px; }
+  .tier-val { width:110px; text-align:right; font-weight:600; }
 </style>
 </head>
 <body>
-<div id="loginView" class="login hide">
-  <div style="font-size:18px;font-weight:700;margin-bottom:6px;">Colab DeepSeek-V4.1-Flash 实时监控台</div>
-  <div class="k">请输入 API Token 登录查看 GPU、内存与推理日志</div>
-  <input id="tok" type="password" placeholder="sk-ds41-..." onkeydown="if(event.key==='Enter')doLogin()">
-  <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">登录面板</button>
-  <div id="lerr" class="sub err"></div>
+<div id="loginView" class="login-box hide">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+    <div style="font-size:18px;font-weight:700;">DeepSeek-V4.1-Flash 监控台</div>
+    <select id="loginThemeSel" onchange="setThemeMode(this.value)">
+      <option value="system">跟随系统</option>
+      <option value="light">亮色</option>
+      <option value="dark">暗色</option>
+    </select>
+  </div>
+  <div class="sub">输入你的 API Key 以查看 G4 实时 GPU、专家分层缓存、DSpark 投机加速与请求明细。</div>
+  <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
+  <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">进入监控台</button>
+  <div id="loginErr" class="sub err" style="margin-top:8px;"></div>
 </div>
+
 <div id="appView" class="wrap hide">
-  <div class="top">
-    <div style="font-size:18px;font-weight:700;">Colab DeepSeek-V4.1-Flash 实时监控台 <span id="vBadge" class="acc" style="font-size:13px;"></span></div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <select id="themeSel" onchange="setTheme(this.value)">
+  <div class="topbar">
+    <div class="title-row">
+      <span id="liveDot" class="dot"></span>
+      <h1 id="mAlias">DeepSeek-V4.1-Flash</h1>
+      <span id="mEngine" class="badge">Xolotl/Strata</span>
+      <span id="mSpecBadge" class="badge purp">KV NVFP4 · DSpark MTP</span>
+      <span id="mConc" class="badge ok">0 活跃请求</span>
+      <span id="mUptime" class="sub" style="margin:0;">运行 --</span>
+      <span id="streamStat" class="sub" style="margin:0;">SSE 连接中</span>
+    </div>
+    <div class="controls">
+      <select id="themeSel" onchange="setThemeMode(this.value)">
         <option value="system">跟随系统</option>
         <option value="light">亮色</option>
         <option value="dark">暗色</option>
       </select>
-      <button id="testBtn" class="btn btn-pri" onclick="quickTest()">一键测速</button>
+      <select id="ivSel" onchange="setIntervalSec(this.value)">
+        <option value="1000">1s 推送</option>
+        <option value="1500" selected>1.5s 推送</option>
+        <option value="3000">3s 推送</option>
+        <option value="5000">5s 推送</option>
+      </select>
+      <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">流式测速</button>
+      <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
       <button class="btn" onclick="doLogout()">退出</button>
     </div>
   </div>
+
+  <div id="activeBar" class="active-bar hide"></div>
+
   <div class="grid4">
-    <div class="card"><div class="k">GPU 显存 &amp; 算力</div><div id="gMem" class="v">--</div><div class="bar"><div id="gBar" style="width:0%"></div></div><div id="gSub" class="sub">--</div></div>
-    <div class="card"><div class="k">DDR5 内存 &amp; 磁盘</div><div id="hMem" class="v">--</div><div class="bar"><div id="hBar" style="width:0%"></div></div><div id="hSub" class="sub">--</div></div>
-    <div class="card"><div class="k">模型与上下文</div><div id="mInfo" class="v">--</div><div id="mSub" class="sub">--</div></div>
-    <div class="card"><div class="k">一键测速结果</div><div id="tRes" class="v ok">--</div><div id="tSub" class="sub">点击右上角一键测速</div></div>
+    <div class="card">
+      <div class="lbl"><span>GPU 显存与算力负载</span><span id="gpuTemp" class="acc">--</span></div>
+      <div class="val-row"><div id="gpuMem" class="val">--</div><span id="gpuPct" class="val-pct">--</span></div>
+      <div class="bar"><div id="gpuBar" style="width:0%"></div></div>
+      <div id="gpuSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>最新 Decode &amp; 引擎吞吐</span><span id="peakTag" class="ok">--</span></div>
+      <div class="val-row"><div id="lastSpeed" class="val ok">--</div><span id="decPct" class="val-pct">--</span></div>
+      <div class="bar"><div id="decBar" style="width:0%"></div></div>
+      <div id="lastSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>专家驻留 &amp; Engram / KV 池</span><span id="cacheAvgTag" class="acc">--</span></div>
+      <div class="val-row"><div id="ctxInfo" class="val">--</div><span id="kvPct" class="val-pct">--</span></div>
+      <div class="bar"><div id="kvBar" style="width:0%"></div></div>
+      <div id="ctxSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>宿主机 DDR5 / /dev/shm / 磁盘</span><span id="cpuTag">--</span></div>
+      <div class="val-row"><div id="ramInfo" class="val">--</div><span id="ramPct" class="val-pct">--</span></div>
+      <div class="bar"><div id="ramBar" style="width:0%"></div></div>
+      <div id="hostSub" class="sub">--</div>
+    </div>
   </div>
-  <div class="card"><div class="k">llama-server 实时日志</div><pre id="logBox"></pre></div>
+
+  <div class="kpi-wrap">
+    <div class="kpi-table">
+      <div class="kpi-cell"><div class="k">累计完成请求</div><div id="sReqs" class="v">--</div><div id="dReqs" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">VRAM 专家直击率</div><div id="sCacheHit" class="v acc">--</div><div id="dCacheHit" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">引擎均 Decode 吞吐</div><div id="sAvgDec" class="v ok">--</div><div id="dAvgDec" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">首字延迟 TTFT 均值</div><div id="sAvgTtft" class="v acc">--</div><div id="dAvgTtft" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">端到端耗时 P50</div><div id="sDurPct" class="v">--</div><div id="dDurPct" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">DSpark MTP 接受</div><div id="sAvgDf" class="v">--</div><div id="dAvgDf" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">累计输入 Tokens</div><div id="sTotIn" class="v">--</div><div id="dTotIn" class="d">--</div></div>
+      <div class="kpi-cell"><div class="k">累计生成 Tokens</div><div id="sTotOut" class="v ok">--</div><div id="dTotOut" class="d">--</div></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="lbl"><span>实时 Decode 吞吐趋势 (tok/s)</span><span id="tpPeak" class="ok">--</span></div>
+      <svg id="tpChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>GPU 功耗 (W) &amp; 算力利用率趋势</span><span id="pwrPeak" class="warn">--</span></div>
+      <svg id="pwrChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
+    </div>
+  </div>
+
+  <div class="grid3">
+    <div class="card">
+      <div class="lbl"><span>延迟分位与引擎状态</span><span id="pipeHealth" class="ok">--</span></div>
+      <table>
+        <thead><tr><th>指标</th><th>均值</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
+        <tbody id="latBody"></tbody>
+      </table>
+      <div id="pipePills" class="pill-row"></div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>MoE 专家分层路由命中分布</span><span id="batchTot" class="acc">--</span></div>
+      <div id="batchBox" class="sub" style="margin-top:4px;">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>Xolotl Pass 耗时与内核拆解</span><span id="specTag" class="acc">--</span></div>
+      <table>
+        <thead><tr><th>阶段</th><th>耗时 / 指标</th><th>占比 / 详情</th></tr></thead>
+        <tbody id="kernelBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px;">
+    <div class="lbl"><span>最近 50 条请求性能明细</span><span id="testRes" class="acc"></span></div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>#</th><th>时间</th><th>协议</th><th>状态</th><th>Prompt</th><th>Output</th><th>TTFT</th><th>Total</th><th>Decode</th></tr></thead>
+        <tbody id="reqBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tabs">
+      <button id="tabLog" class="tab on" onclick="switchTab('log')">实时引擎日志 (150行)</button>
+      <button id="tabCfg" class="tab" onclick="switchTab('cfg')">引擎配置与接入信息</button>
+      <input id="logFilter" type="text" placeholder="关键词过滤日志 (如 serve / DSpark / blocked)" oninput="renderBottom()" style="margin-left:auto;min-width:250px;">
+    </div>
+    <pre id="logBox"></pre>
+  </div>
 </div>
+
 <script>
-const tm = window.matchMedia("(prefers-color-scheme: dark)");
-function applyTheme(m) {
-  const r = m === "system" ? (tm.matches ? "dark" : "light") : m;
-  document.documentElement.setAttribute("data-theme", r);
-  const s = document.getElementById("themeSel"); if (s) s.value = m;
+let paused = false, es = null, intervalMs = 1500, activeTab = "log", lastData = null;
+const $ = (id) => document.getElementById(id);
+const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (themeMedia.matches ? "dark" : "light") : mode;
+  document.documentElement.setAttribute("data-theme", resolved);
+  if ($("themeSel")) $("themeSel").value = mode;
+  if ($("loginThemeSel")) $("loginThemeSel").value = mode;
+  if (lastData) {
+    drawLineChart("tpChart", lastData.series, "decode_tps", "#38bdf8", 30);
+    drawLineChart("pwrChart", lastData.series, "power_w", "#fbbf24", 120);
+  }
 }
-function setTheme(m) { localStorage.setItem("ds41_theme", m); applyTheme(m); }
-applyTheme(localStorage.getItem("ds41_theme") || "system");
+
+function setThemeMode(mode) {
+  const val = (mode === "light" || mode === "dark") ? mode : "system";
+  try { localStorage.setItem("colab_ds41_theme", val); } catch (_) {}
+  applyTheme(val);
+}
+
+themeMedia.addEventListener("change", () => {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_ds41_theme") || "system"; } catch (_) {}
+  if (saved === "system") applyTheme("system");
+});
+
+(function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_ds41_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+})();
+
+function fmtUptime(sec) {
+  if (sec == null) return "--";
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? h + "h " : "") + m + "m " + s + "s";
+}
+
+function stopStream() {
+  if (es) { es.close(); es = null; }
+}
+
+function startStream() {
+  stopStream();
+  if (paused) return;
+  $("streamStat").textContent = "连接中...";
+  es = new EventSource("/api/panel/stream?interval=" + (intervalMs / 1000).toFixed(1));
+  es.onopen = () => {
+    $("liveDot").style.background = "var(--ok)";
+    $("streamStat").textContent = "SSE 实时流";
+  };
+  es.onmessage = (ev) => {
+    if (paused) return;
+    try { applySnapshot(JSON.parse(ev.data)); } catch (_) {}
+  };
+  es.onerror = () => {
+    if (paused) return;
+    $("liveDot").style.background = "var(--warn)";
+    $("streamStat").textContent = "重连中...";
+  };
+}
+
+function setIntervalSec(ms) {
+  intervalMs = Number(ms) || 1500;
+  if (!paused && $("appView") && !$("appView").classList.contains("hide")) startStream();
+}
+
 async function doLogin() {
-  const r = await fetch("/api/panel/login", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ token:document.getElementById("tok").value.trim() }) });
-  if (!r.ok) { document.getElementById("lerr").textContent = "Token 不正确"; return; }
+  $("loginErr").textContent = "";
+  const r = await fetch("/api/panel/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: $("tokInput").value.trim() })
+  });
+  if (!r.ok) { $("loginErr").textContent = "Token 不正确"; return; }
+  $("tokInput").value = "";
   initApp();
 }
-async function doLogout() { await fetch("/api/panel/logout", { method:"POST" }); location.reload(); }
-async function quickTest() {
-  const btn = document.getElementById("testBtn"); btn.disabled = true; btn.textContent = "测速中...";
+
+async function doLogout() {
+  stopStream();
+  await fetch("/api/panel/logout", { method: "POST" });
+  $("appView").classList.add("hide");
+  $("loginView").classList.remove("hide");
+}
+
+function togglePause() {
+  paused = !paused;
+  $("pauseBtn").textContent = paused ? "恢复" : "暂停";
+  $("liveDot").style.background = paused ? "var(--warn)" : "var(--ok)";
+  if (paused) {
+    stopStream();
+    $("streamStat").textContent = "已暂停";
+  } else {
+    startStream();
+  }
+}
+
+function switchTab(t) {
+  activeTab = t;
+  $("tabLog").classList.toggle("on", t === "log");
+  $("tabCfg").classList.toggle("on", t === "cfg");
+  renderBottom();
+}
+
+function renderBottom() {
+  if (!lastData) return;
+  const q = ($("logFilter").value || "").trim().toLowerCase();
+  const src = activeTab === "log" ? (lastData.logs || []) : (lastData.config_lines || []);
+  const filtered = q ? src.filter(l => l.toLowerCase().includes(q)) : src;
+  const box = $("logBox");
+  box.textContent = filtered.join("\\n");
+  if (activeTab === "log" && !q) box.scrollTop = box.scrollHeight;
+}
+
+function drawLineChart(svgId, series, key, color, maxFloor) {
+  const svg = $(svgId);
+  if (!series || series.length === 0) { svg.innerHTML = ""; return 0; }
+  const cs = getComputedStyle(document.documentElement);
+  const gridCol = (cs.getPropertyValue("--grid") || "#1e293b").trim();
+  const mutCol = (cs.getPropertyValue("--mut") || "#64748b").trim();
+  const vals = series.map(s => Number(s[key] || 0));
+  const maxV = Math.max(maxFloor, ...vals);
+  const w = 640, h = 140, padL = 42, padR = 10, padT = 10, padB = 18;
+  const grid = [0, 0.5, 1].map(f => {
+    const y = padT + (1 - f) * (h - padT - padB);
+    const v = Math.round(maxV * f);
+    return '<line x1="' + padL + '" y1="' + y + '" x2="' + (w - padR) + '" y2="' + y + '" stroke="' + gridCol + '" stroke-width="1"/>' +
+           '<text x="4" y="' + (y + 4) + '" fill="' + mutCol + '" font-size="10">' + v + '</text>';
+  }).join("");
+  const pts = vals.map((v, i) => {
+    const x = padL + (i / Math.max(1, vals.length - 1)) * (w - padL - padR);
+    const y = padT + (1 - v / maxV) * (h - padT - padB);
+    return x.toFixed(1) + "," + y.toFixed(1);
+  }).join(" ");
+  svg.innerHTML = grid + '<polyline fill="none" stroke="' + color + '" stroke-width="2.2" points="' + pts + '"/>';
+  return Math.max(...vals);
+}
+
+async function runQuickTest() {
+  const btn = $("benchBtn");
+  btn.disabled = true; btn.textContent = "流式测速中...";
+  $("testRes").textContent = "正在流式请求 (stream=true)...";
   const t0 = performance.now();
+  let ttft = null, chunks = 0, usageTok = 0;
   try {
-    const r = await fetch("/v1/chat/completions", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ model:"DeepSeek-V4.1-Flash", messages:[{role:"user",content:"Count 1 to 20 in JSON array only."}], max_tokens:128, stream:false }) });
-    const d = await r.json(); const dt = ((performance.now()-t0)/1000).toFixed(2); const tok = d?.usage?.completion_tokens || 0;
-    document.getElementById("tRes").textContent = (tok/Number(dt)).toFixed(1) + " tok/s";
-    document.getElementById("tSub").textContent = tok + " tok / " + dt + "s";
-  } catch (e) { document.getElementById("tSub").textContent = e.message; }
-  finally { btn.disabled = false; btn.textContent = "一键测速"; }
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: $("mAlias").textContent,
+        messages: [{ role: "user", content: "输出 1 到 20 的平方数，尽量简洁。" }],
+        max_tokens: 160,
+        stream: true
+      })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\\n");
+      buf = lines.pop() || "";
+      for (const ln of lines) {
+        if (!ln.startsWith("data:")) continue;
+        const p = ln.slice(5).trim();
+        if (!p || p === "[DONE]") continue;
+        try {
+          const obj = JSON.parse(p);
+          if (ttft === null && obj.choices?.[0]?.delta) {
+            ttft = ((performance.now() - t0) / 1000).toFixed(1);
+            $("testRes").textContent = "首字 " + ttft + "s，接收流中...";
+          }
+          if (obj.choices?.[0]?.delta?.content || obj.choices?.[0]?.delta?.reasoning_content) chunks += 1;
+          if (obj.usage?.completion_tokens) usageTok = obj.usage.completion_tokens;
+        } catch (_) {}
+      }
+    }
+    const dt = (performance.now() - t0) / 1000;
+    const tok = usageTok || chunks;
+    const genDt = ttft ? Math.max(0.1, dt - Number(ttft)) : dt;
+    $("testRes").textContent = "实测完成: " + tok + " tok | TTFT " + (ttft || dt.toFixed(1)) + "s | 生成 " + (tok / genDt).toFixed(1) + " tok/s";
+    await refresh();
+  } catch (e) {
+    $("testRes").textContent = "测速失败: " + e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = "流式测速";
+  }
 }
-function render(d) {
-  document.getElementById("vBadge").textContent = "[" + d.variant + "]";
+
+async function refresh() {
+  if (paused) return;
+  const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
+  if (r.status === 401) {
+    stopStream();
+    $("appView").classList.add("hide");
+    $("loginView").classList.remove("hide");
+    return;
+  }
+  applySnapshot(await r.json());
+}
+
+function applySnapshot(d) {
+  lastData = d;
+  const x = d.xolotl || {};
+  const sm = d.summary || {};
+  const lt = d.latency || {};
+  const active = d.active_requests || [];
+  const reqs = d.recent_requests || [];
+
+  $("mAlias").textContent = d.model_alias || "DeepSeek-V4.1-Flash";
+  $("mEngine").textContent = "Xolotl / Strata (" + (d.variant || "xq-v4") + ")";
+  $("mSpecBadge").textContent = (x.kv_mode || "KV NVFP4") + " · DSpark " + (x.dspark_tok_pass ? x.dspark_tok_pass + " tok/pass" : "MTP");
+  $("mConc").textContent = active.length + " 活跃请求";
+  $("mUptime").textContent = "运行 " + fmtUptime(d.uptime_sec);
+
+  if (active.length > 0) {
+    $("activeBar").classList.remove("hide");
+    $("activeBar").innerHTML = "<strong>进行中请求:</strong> " + active.map(a =>
+      '<span class="pill">#' + a.id + ' · ' + a.protocol + ' · 已耗时 ' + a.elapsed_s + 's</span>'
+    ).join(" ");
+  } else {
+    $("activeBar").classList.add("hide");
+  }
+
   if (d.gpu) {
-    const pct = ((d.gpu.mem_used_mib/d.gpu.mem_total_mib)*100).toFixed(1);
-    document.getElementById("gMem").textContent = (d.gpu.mem_used_mib/1024).toFixed(1) + " / " + (d.gpu.mem_total_mib/1024).toFixed(1) + " GiB (" + pct + "%)";
-    document.getElementById("gBar").style.width = pct + "%";
-    document.getElementById("gSub").textContent = d.gpu.name + " · GPU " + d.gpu.util_gpu + "% · " + d.gpu.temp_c + "°C · " + d.gpu.power_w + "W";
+    const pct = ((d.gpu.mem_used_mib / d.gpu.mem_total_mib) * 100).toFixed(1);
+    $("gpuMem").textContent = (d.gpu.mem_used_mib / 1024).toFixed(1) + " / " + (d.gpu.mem_total_mib / 1024).toFixed(1) + " GiB";
+    $("gpuPct").textContent = pct + "%";
+    $("gpuBar").style.width = pct + "%";
+    $("gpuTemp").textContent = d.gpu.temp_c + "°C · " + d.gpu.power_w + "/" + d.gpu.power_limit_w + "W";
+    $("gpuSub").textContent = d.gpu.name + " · GPU " + d.gpu.util_gpu + "% · MemBW " + d.gpu.util_mem + "% · SM " + d.gpu.clock_mhz + "MHz";
   }
+
+  const lastTps = Number(x.last_decode_tps || sm.avg_decode_tps || 0);
+  const peakTps = Number(sm.peak_decode_tps || lastTps || 0);
+  $("peakTag").textContent = "峰值 " + peakTps.toFixed(1) + " tok/s";
+  $("lastSpeed").textContent = lastTps > 0 ? lastTps.toFixed(2) + " tok/s" : "--";
+  const decPct = Math.min(100, (lastTps / 45) * 100).toFixed(0);
+  $("decPct").textContent = lastTps > 0 ? decPct + "% (45基准)" : "--";
+  $("decBar").style.width = decPct + "%";
+  $("lastSub").textContent = "DSpark " + (x.dspark_passes || 0) + " passes · " + (x.dspark_tok_pass || "--") + " tok/pass · lookup " + (x.lookup_info || "--");
+
+  const vramExp = x.vram_experts || 7181;
+  const totalExp = 15360;
+  const expPct = ((vramExp / totalExp) * 100).toFixed(1);
+  $("cacheAvgTag").textContent = "131K NVFP4 KV";
+  $("ctxInfo").textContent = vramExp + " / " + totalExp + " 专家";
+  $("kvPct").textContent = expPct + "% VRAM";
+  $("kvBar").style.width = expPct + "%";
+  $("ctxSub").textContent = "Engram: " + (x.engram_info || "103G IQ4_NL (/dev/shm)") + " · " + (x.kv_mode || "NVFP4+MXFP4");
+
   if (d.host) {
-    const hp = ((d.host.used_gib/d.host.total_gib)*100).toFixed(1);
-    document.getElementById("hMem").textContent = d.host.used_gib + " / " + d.host.total_gib + " GiB (" + hp + "%)";
-    document.getElementById("hBar").style.width = hp + "%";
-    document.getElementById("hSub").textContent = "磁盘剩余 " + d.host.disk_free_gib + " / " + d.host.disk_total_gib + " GiB";
+    const rp = ((d.host.used_gib / d.host.total_gib) * 100).toFixed(1);
+    $("ramInfo").textContent = d.host.used_gib + " / " + d.host.total_gib + " GiB";
+    $("ramPct").textContent = rp + "%";
+    $("ramBar").style.width = rp + "%";
+    $("cpuTag").textContent = "CPU " + d.host.cpu_pct + "% · " + d.host.cores + "核";
+    $("hostSub").textContent = "/dev/shm " + d.host.shm_used_gib + "/" + d.host.shm_total_gib + " GiB · NVMe 剩余 " + d.host.disk_free_gib + " / " + d.host.disk_total_gib + " GiB";
   }
-  document.getElementById("mInfo").textContent = d.model_alias;
-  document.getElementById("mSub").textContent = "Variant: " + d.variant;
-  document.getElementById("logBox").textContent = (d.logs || []).join("\\n");
+
+  $("sReqs").textContent = sm.total_requests ?? reqs.length;
+  $("dReqs").textContent = "进行中 " + active.length + " · 错误 " + (sm.error_requests || 0);
+  $("sCacheHit").textContent = (x.expert_hit_pct ?? 0) + "%";
+  $("dCacheHit").textContent = "VRAM " + (x.exp_hit || 0) + " / 总 " + (x.exp_total || 0);
+  $("sAvgDec").textContent = (sm.avg_decode_tps || 0) + " tok/s";
+  $("dAvgDec").textContent = "峰值 " + peakTps.toFixed(1) + " tok/s";
+  $("sAvgTtft").textContent = sm.avg_ttft_s ? sm.avg_ttft_s + " s" : "--";
+  $("dAvgTtft").textContent = "Prefill " + (x.last_prefill_tps || "--") + " tok/s";
+  $("sDurPct").textContent = lt.total_p50_s ? lt.total_p50_s + " s" : "--";
+  $("dDurPct").textContent = "P95 " + (lt.total_p95_s || "--") + " s";
+  $("sAvgDf").textContent = x.dspark_tok_pass ? x.dspark_tok_pass + " tok/pass" : "--";
+  $("dAvgDf").textContent = (x.dspark_passes || 0) + " passes";
+  $("sTotIn").textContent = sm.total_prompt_tokens || 0;
+  $("dTotIn").textContent = "最近50条累计";
+  $("sTotOut").textContent = sm.total_output_tokens || 0;
+  $("dTotOut").textContent = "最近50条累计";
+
+  const maxTp = drawLineChart("tpChart", d.series, "decode_tps", "#38bdf8", 30);
+  $("tpPeak").textContent = "峰值 " + maxTp.toFixed(1) + " tok/s";
+  const maxPwr = drawLineChart("pwrChart", d.series, "power_w", "#fbbf24", 120);
+  $("pwrPeak").textContent = "峰值 " + maxPwr.toFixed(0) + " W";
+
+  $("pipeHealth").textContent = active.length > 0 ? "推理中" : "空闲就绪";
+  $("latBody").innerHTML = [
+    ["TTFT (s)", lt.ttft_avg_s, lt.ttft_p50_s, lt.ttft_p95_s, lt.ttft_p99_s],
+    ["端到端 (s)", lt.total_avg_s, lt.total_p50_s, lt.total_p95_s, lt.total_p99_s],
+    ["Decode (tok/s)", sm.avg_decode_tps, lt.dec_p50_tps, lt.dec_p95_tps, peakTps],
+  ].map(r => "<tr><td>" + r[0] + "</td><td>" + (r[1] ?? "--") + "</td><td>" + (r[2] ?? "--") + "</td><td>" + (r[3] ?? "--") + "</td><td>" + (r[4] ?? "--") + "</td></tr>").join("");
+
+  $("pipePills").innerHTML = [
+    "Arena: " + (x.arena_gib || 48) + " GiB",
+    "Engram: /dev/shm",
+    "Ctx: 131,072",
+    "File Tier: " + (x.file_experts || 5982) + " 专家",
+  ].map(t => '<span class="pill">' + t + '</span>').join("");
+
+  const expTot = Math.max(1, x.exp_total || 1);
+  const tiers = [
+    ["VRAM Hit", x.exp_hit || 0, "#34d399"],
+    ["PCIe RAM", x.exp_pcie || 0, "#38bdf8"],
+    ["CPU", x.exp_cpu || 0, "#a78bfa"],
+    ["File NVMe", x.exp_file || 0, "#fbbf24"],
+  ];
+  $("batchTot").textContent = "总路由 " + (x.exp_total || 0) + " 次";
+  $("batchBox").innerHTML = tiers.map(([name, cnt, col]) => {
+    const p = ((cnt / expTot) * 100).toFixed(1);
+    return '<div class="tier-row"><div class="tier-lbl">' + name + '</div><div class="tier-track"><div class="tier-fill" style="width:' + p + '%;background:' + col + ';"></div></div><div class="tier-val">' + cnt + ' (' + p + '%)</div></div>';
+  }).join("");
+
+  const ps = x.pass_split || {};
+  $("specTag").textContent = ps.total_ms ? ps.total_ms + " ms/pass" : "--";
+  $("kernelBody").innerHTML = [
+    ["Verify 总耗时", (ps.total_ms ?? "--") + " ms", "单次 DSpark 验证"],
+    ["Dense / Tier", (ps.dense_ms ?? "--") + " / " + (ps.tier_ms ?? "--") + " ms", "稠密层 / MoE专家"],
+    ["Draft + Sample", (ps.draft_ms ?? "--") + " / " + (ps.sample_ms ?? "--") + " ms", "草稿 + 采样"],
+    ["File 磁盘阻塞", (ps.file_blocked_ms ?? "--") + " ms", (ps.file_blocked_pct ?? "--") + "% 占比"],
+  ].map(r => "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td><td class='sub'>" + r[2] + "</td></tr>").join("");
+
+  $("reqBody").innerHTML = reqs.map(r =>
+    "<tr><td>#" + r.id + "</td><td>" + r.time + "</td><td>" + r.protocol + "</td><td class='" + (r.status < 400 ? "ok" : "err") + "'>" + r.status + "</td><td>" + (r.prompt_tok ?? "--") + "</td><td>" + (r.output_tok ?? "--") + "</td><td>" + (r.ttft_s ?? "--") + "s</td><td>" + (r.total_s ?? "--") + "s</td><td class='ok'>" + (r.decode_tps ?? "--") + "</td></tr>"
+  ).join("");
+
+  renderBottom();
 }
-function initApp() {
-  document.getElementById("loginView").classList.add("hide");
-  document.getElementById("appView").classList.remove("hide");
-  const es = new EventSource("/api/panel/stream");
-  es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch {} };
+
+async function initApp() {
+  $("loginView").classList.add("hide");
+  $("appView").classList.remove("hide");
+  await refresh();
+  startStream();
 }
+
 (async () => {
-  const r = await fetch("/api/panel/snapshot", { cache:"no-store" });
-  if (r.status === 401) document.getElementById("loginView").classList.remove("hide");
-  else { render(await r.json()); initApp(); }
+  const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
+  if (r.status === 401) $("loginView").classList.remove("hide");
+  else initApp();
 })();
 </script>
 </body>
@@ -498,13 +1563,28 @@ function initApp() {
 def read_gpu_info():
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu", "--format=csv,noheader,nounits"],
-            text=True, timeout=2,
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,power.limit,temperature.gpu,clocks.current.sm",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2,
         ).strip().splitlines()
         if out:
             p = [x.strip() for x in out[0].split(",")]
-            if len(p) >= 6:
-                return {"name": p[0], "util_gpu": float(p[1]), "mem_used_mib": float(p[2]), "mem_total_mib": float(p[3]), "power_w": float(p[4]), "temp_c": float(p[5])}
+            if len(p) >= 9:
+                return {
+                    "name": p[0],
+                    "util_gpu": float(p[1]),
+                    "util_mem": float(p[2]),
+                    "mem_used_mib": float(p[3]),
+                    "mem_total_mib": float(p[4]),
+                    "power_w": round(float(p[5]), 1),
+                    "power_limit_w": round(float(p[6]), 0),
+                    "temp_c": float(p[7]),
+                    "clock_mhz": int(float(p[8])),
+                }
     except Exception:
         pass
     return None
@@ -518,17 +1598,192 @@ def read_host_info():
             val = rest.strip().split(" ")[0]
             if val.isdigit():
                 info[k] = int(val) * 1024
-        tot, avail = info.get("MemTotal", 0), info.get("MemAvailable", 0)
+        tot = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", 0)
         gb = 1024 ** 3
         du = shutil.disk_usage("/content" if Path("/content").exists() else "/")
-        return {"total_gib": round(tot/gb, 1), "used_gib": round(max(0, tot-avail)/gb, 1), "disk_free_gib": round(du.free/gb, 1), "disk_total_gib": round(du.total/gb, 1)}
+        shm_u = shutil.disk_usage("/dev/shm") if Path("/dev/shm").exists() else None
+        load_1m = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
+        cores = os.cpu_count() or 1
+        return {
+            "total_gib": round(tot / gb, 1),
+            "used_gib": round(max(0, tot - avail) / gb, 1),
+            "avail_gib": round(avail / gb, 1),
+            "shm_used_gib": round(shm_u.used / gb, 1) if shm_u else 0.0,
+            "shm_total_gib": round(shm_u.total / gb, 1) if shm_u else 0.0,
+            "disk_free_gib": round(du.free / gb, 1),
+            "disk_total_gib": round(du.total / gb, 1),
+            "cores": cores,
+            "load_1m": round(load_1m, 2),
+            "cpu_pct": round(min(100.0, (load_1m / cores) * 100.0), 1),
+        }
     except Exception:
         return None
 
 
+def _pct(vals, q):
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+    return round(s[idx], 2)
+
+
+def parse_xolotl_log(lines):
+    out = {
+        "kv_mode": "NVFP4 + MXFP4",
+        "vram_experts": 7181,
+        "file_experts": 5982,
+        "arena_gib": 48,
+        "engram_info": "103G IQ4_NL (/dev/shm)",
+        "last_decode_tps": 0.0,
+        "last_prefill_tps": None,
+        "dspark_passes": 0,
+        "dspark_tok_pass": None,
+        "lookup_info": "--",
+        "exp_hit": 0,
+        "exp_cpu": 0,
+        "exp_pcie": 0,
+        "exp_file": 0,
+        "exp_total": 0,
+        "expert_hit_pct": 0.0,
+        "pass_split": {},
+        "dec_samples": [],
+    }
+    for ln in lines:
+        if "kv: compressed KV" in ln:
+            out["kv_mode"] = ln.split("kv:", 1)[1].strip().split("(")[0].strip()
+        m_v = re.search(r"(\d+)\s+experts stay", ln)
+        if m_v:
+            out["vram_experts"] = int(m_v.group(1))
+        m_ft = re.search(r"file-tier experts\s+(\d+)", ln)
+        if m_ft:
+            out["file_experts"] = int(m_ft.group(1))
+        m_ag = re.search(r"--arena-gib\s+(\d+)", ln)
+        if m_ag:
+            out["arena_gib"] = int(m_ag.group(1))
+        m_lk = re.search(r"lookup\s+(\d+/\d+)\s+drafts", ln)
+        if m_lk:
+            out["lookup_info"] = m_lk.group(1)
+        m_pr = re.search(r"serve:\s+prompt\s+\d+\s+tokens.*=\s+([\d.]+)\s+tok/s", ln)
+        if m_pr:
+            out["last_prefill_tps"] = float(m_pr.group(1))
+        m_dec = re.search(r"serve:\s+\d+\s+tokens in [\d.]+ s =\s+([\d.]+)\s+tok/s.*experts:\s+(\d+)\s+hit,\s+(\d+)\s+cpu,\s+(\d+)\s+pcie,\s+(\d+)\s+file", ln)
+        if m_dec:
+            tps = float(m_dec.group(1))
+            out["last_decode_tps"] = tps
+            out["dec_samples"].append(tps)
+            h, c, p, f = int(m_dec.group(2)), int(m_dec.group(3)), int(m_dec.group(4)), int(m_dec.group(5))
+            tot = max(1, h + c + p + f)
+            out["exp_hit"], out["exp_cpu"], out["exp_pcie"], out["exp_file"] = h, c, p, f
+            out["exp_total"] = tot
+            out["expert_hit_pct"] = round((h / tot) * 100.0, 1)
+        m_ds = re.search(r"serve:\s+DSpark\s+(\d+)\s+passes,\s+([\d.]+)\s+tokens/pass", ln)
+        if m_ds:
+            out["dspark_passes"] = int(m_ds.group(1))
+            out["dspark_tok_pass"] = float(m_ds.group(2))
+        m_ps = re.search(
+            r"pass split\s+([\d.]+)\s+ms/pass\s+=\s+verify\s+[\d.]+\s+\(dense\s+([\d.]+),\s+tier\s+([\d.]+).*?\)\s+\+\s+sample\s+([\d.]+)\s+\+\s+draft\s+([\d.]+).*?file blocked\s+([\d.]+)\s+ms/pass\s+\(([\d.]+)%\)",
+            ln,
+        )
+        if m_ps:
+            out["pass_split"] = {
+                "total_ms": float(m_ps.group(1)),
+                "dense_ms": float(m_ps.group(2)),
+                "tier_ms": float(m_ps.group(3)),
+                "sample_ms": float(m_ps.group(4)),
+                "draft_ms": float(m_ps.group(5)),
+                "file_blocked_ms": float(m_ps.group(6)),
+                "file_blocked_pct": float(m_ps.group(7)),
+            }
+    return out
+
+
 def collect_snapshot():
-    logs = SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-80:] if SERVER_LOG.exists() else []
-    return {"ok": True, "variant": VARIANT, "model_alias": MODEL_ALIAS, "gpu": read_gpu_info(), "host": read_host_info(), "logs": logs}
+    global LAST_SAMPLE_TS, LAST_DECODE_TPS
+    lines = []
+    if SERVER_LOG.exists():
+        try:
+            lines = SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-800:]
+        except Exception:
+            lines = []
+    gpu = read_gpu_info()
+    host = read_host_info()
+    xolotl = parse_xolotl_log(lines)
+
+    with STATE_LOCK:
+        active = [
+            {
+                "id": v["id"],
+                "protocol": v["protocol"],
+                "elapsed_s": round(time.time() - v["t0"], 1),
+            }
+            for v in ACTIVE_REQUESTS.values()
+        ]
+        recent = list(reversed(list(RECENT_REQUESTS)))
+        now = time.time()
+        if xolotl["last_decode_tps"] > 0:
+            LAST_DECODE_TPS = xolotl["last_decode_tps"]
+        if now - LAST_SAMPLE_TS >= 1.2:
+            LAST_SAMPLE_TS = now
+            HISTORY_SERIES.append({
+                "time": time.strftime("%H:%M:%S"),
+                "decode_tps": LAST_DECODE_TPS,
+                "power_w": gpu["power_w"] if gpu else 0.0,
+                "util_gpu": gpu["util_gpu"] if gpu else 0.0,
+            })
+        series = list(HISTORY_SERIES)
+
+    dec_vals = [r["decode_tps"] for r in recent if r.get("decode_tps")] or xolotl["dec_samples"]
+    ttft_vals = [r["ttft_s"] for r in recent if r.get("ttft_s") is not None]
+    tot_vals = [r["total_s"] for r in recent if r.get("total_s") is not None]
+
+    cfg_lines = [
+        f"Variant: {VARIANT}",
+        f"Model Alias: {MODEL_ALIAS}",
+        "Context Window: 131072 tokens",
+        f"KV Cache: {xolotl['kv_mode']}",
+        f"Engram: {xolotl['engram_info']}",
+        f"RAM Arena: {xolotl['arena_gib']} GiB pinned",
+        f"VRAM Experts: {xolotl['vram_experts']} / 15360",
+        f"Listen Proxy: 127.0.0.1:{LISTEN_PORT} -> 127.0.0.1:{BACKEND_PORT}",
+    ]
+
+    return {
+        "ok": True,
+        "variant": VARIANT,
+        "model_alias": MODEL_ALIAS,
+        "uptime_sec": int(time.time() - START_TS),
+        "gpu": gpu,
+        "host": host,
+        "xolotl": xolotl,
+        "summary": {
+            "total_requests": len(recent),
+            "error_requests": sum(1 for r in recent if r.get("status", 200) >= 400),
+            "avg_decode_tps": round(sum(dec_vals) / len(dec_vals), 1) if dec_vals else 0.0,
+            "peak_decode_tps": round(max(dec_vals), 1) if dec_vals else 0.0,
+            "avg_ttft_s": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else None,
+            "total_prompt_tokens": sum(r.get("prompt_tok") or 0 for r in recent),
+            "total_output_tokens": sum(r.get("output_tok") or 0 for r in recent),
+        },
+        "latency": {
+            "ttft_avg_s": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else None,
+            "ttft_p50_s": _pct(ttft_vals, 0.50),
+            "ttft_p95_s": _pct(ttft_vals, 0.95),
+            "ttft_p99_s": _pct(ttft_vals, 0.99),
+            "total_avg_s": round(sum(tot_vals) / len(tot_vals), 2) if tot_vals else None,
+            "total_p50_s": _pct(tot_vals, 0.50),
+            "total_p95_s": _pct(tot_vals, 0.95),
+            "total_p99_s": _pct(tot_vals, 0.99),
+            "dec_p50_tps": _pct(dec_vals, 0.50),
+            "dec_p95_tps": _pct(dec_vals, 0.95),
+        },
+        "series": series,
+        "active_requests": active,
+        "recent_requests": recent,
+        "logs": lines[-150:],
+        "config_lines": cfg_lines,
+    }
 
 
 def rewrite_response_json(path_only, raw_bytes):
@@ -597,7 +1852,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle(self):
-        path_only = self.path.split("?", 1)[0]
+        global REQ_SEQ
+        parsed = urlsplit(self.path)
+        path_only = parsed.path
         if path_only == "/__proxy_health":
             self._send_json(200, {"ok": True})
             return
@@ -636,6 +1893,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if not self._is_authorized():
                 self._send_json(401, {"ok": False})
                 return
+            qs = parse_qs(parsed.query)
+            try:
+                iv = min(10.0, max(1.0, float((qs.get("interval") or ["1.5"])[0])))
+            except Exception:
+                iv = 1.5
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -647,7 +1909,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     payload = ("data: " + json.dumps(collect_snapshot(), ensure_ascii=False) + "\n\n").encode("utf-8")
                     self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
                     self.wfile.flush()
-                    time.sleep(1.5)
+                    time.sleep(iv)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
@@ -660,10 +1922,28 @@ class ProxyHandler(BaseHTTPRequestHandler):
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS and k.lower() != "content-length"}
         if body or self.command in ("POST", "PUT", "PATCH"):
             fwd["Content-Length"] = str(len(body))
+
+        track_id = None
+        t0 = time.time()
+        ttft_s = None
+        if self.command == "POST" and path_only in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            with STATE_LOCK:
+                REQ_SEQ += 1
+                track_id = REQ_SEQ
+                ACTIVE_REQUESTS[track_id] = {
+                    "id": track_id,
+                    "protocol": "Anthropic" if path_only == "/v1/messages" else "OpenAI",
+                    "t0": t0,
+                }
+
         conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
+        status_code = 500
+        prompt_tok = None
+        output_tok = None
         try:
             conn.request(self.command, self.path, body=body if body else None, headers=fwd)
             resp = conn.getresponse()
+            status_code = resp.status
             self.send_response(resp.status, resp.reason)
             ctype = (resp.getheader("Content-Type") or "").lower()
             is_stream = "text/event-stream" in ctype or resp.getheader("Content-Length") is None
@@ -673,18 +1953,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if is_stream:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
+                stream_chunks = 0
                 while True:
                     chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                     if not chunk:
                         break
+                    if ttft_s is None:
+                        ttft_s = round(time.time() - t0, 2)
+                    stream_chunks += 1
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
+                output_tok = stream_chunks
             else:
                 data = resp.read()
+                ttft_s = round(time.time() - t0, 2)
                 if path_only.startswith("/v1/") and "application/json" in ctype:
                     data = rewrite_response_json(path_only, data)
+                    try:
+                        parsed_resp = json.loads(data.decode("utf-8"))
+                        usage = parsed_resp.get("usage") or {}
+                        prompt_tok = usage.get("prompt_tokens") or usage.get("input_tokens")
+                        output_tok = usage.get("completion_tokens") or usage.get("output_tokens")
+                    except Exception:
+                        pass
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 if data:
@@ -692,6 +1985,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
         finally:
             conn.close()
+            if track_id is not None:
+                total_s = round(time.time() - t0, 2)
+                gen_s = max(0.1, total_s - (ttft_s or 0.0)) if ttft_s and total_s > ttft_s else total_s
+                dec_tps = round(output_tok / gen_s, 1) if output_tok and gen_s > 0 else None
+                with STATE_LOCK:
+                    info = ACTIVE_REQUESTS.pop(track_id, {"id": track_id, "protocol": "OpenAI"})
+                    RECENT_REQUESTS.append({
+                        "id": info["id"],
+                        "time": time.strftime("%H:%M:%S"),
+                        "protocol": info["protocol"],
+                        "status": status_code,
+                        "prompt_tok": prompt_tok,
+                        "output_tok": output_tok,
+                        "ttft_s": ttft_s,
+                        "total_s": total_s,
+                        "decode_tps": dec_tps,
+                    })
 
     def do_GET(self):
         self._handle()
@@ -706,6 +2016,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     srv = ReusableThreadingHTTPServer(("127.0.0.1", LISTEN_PORT), ProxyHandler)
     srv.serve_forever()
+
 '''
 
 
@@ -782,13 +2093,33 @@ def main() -> int:
     kill_existing_processes()
     gpu_info, cuda_ver = detect_gpu_and_cuda()
     log(f"GPU: {gpu_info} | CUDA: {cuda_ver}")
-    llama_bin, lib_dir = install_llama_cpp(cuda_ver)
-    first_shard, mmproj_path, hybrid_offload = stage_variant_weights(cfg)
+
+    variant = str(cfg.get("variant", "xolotl-xq-v4-uncensored")).strip() or "xolotl-xq-v4-uncensored"
+    model_alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
     port = int(cfg.get("port", 8000))
     backend_port = port + 1
-    start_llama_server(llama_bin, lib_dir, first_shard, mmproj_path, hybrid_offload, cfg, backend_port)
-    variant = str(cfg.get("variant", "abiray-gsq-iq2xxs"))
-    model_alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
+
+    if variant == "xolotl-xq-v4-uncensored":
+        install_xolotl()
+        model_dir = download_xolotl_v4(cfg)
+        if bool(cfg.get("prepare_only", False)):
+            res = {
+                "ok": True,
+                "prepared": True,
+                "variant": variant,
+                "model_alias": model_alias,
+                "model_dir": str(model_dir),
+                "gpu_info": gpu_info,
+            }
+            print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
+            return 0
+        engram_dir = ensure_engram_dir(cfg)
+        start_xolotl_server(cfg, model_dir, engram_dir, backend_port)
+    else:
+        llama_bin, lib_dir = install_llama_cpp(cuda_ver)
+        first_shard, mmproj_path, hybrid_offload = stage_variant_weights(cfg)
+        start_llama_server(llama_bin, lib_dir, first_shard, mmproj_path, hybrid_offload, cfg, backend_port)
+
     start_proxy(port, backend_port, cfg["api_key"], variant, model_alias)
     public_url = start_tunnel(cfg)
     res = {
