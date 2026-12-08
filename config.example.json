@@ -1,0 +1,20 @@
+{
+  "variant": "abiray-gsq-iq2xxs",
+  "custom_repo": "",
+  "custom_quant": "IQ2_XXS",
+  "model_alias": "DeepSeek-V4.1-Flash",
+  "ctx_size": 131072,
+  "vision": false,
+  "full_engram": false,
+  "accelerator": "G4",
+  "shape": "STANDARD",
+  "sniper_interval": 30,
+  "port": 8000,
+  "api_key": "",
+  "hf_token": "",
+  "tunnel": "cloudflare",
+  "cloudflared_token": "",
+  "cloudflared_public_url": "",
+  "ngrok_authtoken": "",
+  "ngrok_domain": ""
+}

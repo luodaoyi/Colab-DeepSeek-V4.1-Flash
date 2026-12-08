@@ -1,0 +1,14 @@
+{
+  "name": "colab-deepseek-v41-flash",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Zero-dependency Colab G4 (96GB) launcher for DeepSeek-V4.1-Flash 748B (2-bit GGUF variants: Abiray Uncensored, ISTA-DASLab Coder + Full Engram, Unsloth UD-IQ2_XXS, and custom HF GGUF repos)",
+  "scripts": {
+    "start": "node launcher.mjs start",
+    "chat": "node launcher.mjs chat",
+    "status": "node launcher.mjs status",
+    "stop": "node launcher.mjs stop",
+    "test": "node --test test/*.test.mjs"
+  }
+}
