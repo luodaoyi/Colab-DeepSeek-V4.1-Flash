@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { colabPanel, executeRemoteBootstrap } from './lib/colab-client.mjs';
 
@@ -52,6 +54,8 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (flags['full-engram'] !== undefined) merged.full_engram = String(flags['full-engram']) !== 'false' && flags['full-engram'] !== false;
   if (flags['engram-dir']) merged.engram_dir = String(flags['engram-dir']);
   if (flags['drive-cache-dir']) merged.drive_cache_dir = String(flags['drive-cache-dir']);
+  if (flags['save-to-drive'] !== undefined) merged.save_to_drive = String(flags['save-to-drive']) !== 'false' && flags['save-to-drive'] !== false;
+  if (flags['load-after-save'] !== undefined) merged.load_after_save = String(flags['load-after-save']).toLowerCase();
   if (flags['arena-gib']) merged.arena_gib = Number(flags['arena-gib']);
   if (flags['fast-mode'] !== undefined) merged.fast_mode = String(flags['fast-mode']) !== 'false' && flags['fast-mode'] !== false;
   if (flags['prompt-batch']) merged.prompt_batch = Number(flags['prompt-batch']);
@@ -71,6 +75,8 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (merged.fast_mode === undefined) merged.fast_mode = true;
   if (!merged.prompt_batch) merged.prompt_batch = 4096;
   if (!merged.drive_cache_dir) merged.drive_cache_dir = '/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache';
+  if (merged.save_to_drive === undefined) merged.save_to_drive = false;
+  if (!merged.load_after_save) merged.load_after_save = 'ask';
   return merged;
 }
 
@@ -126,10 +132,15 @@ async function cmdStart(flags) {
   const bootstrapSource = fs.readFileSync(BOOTSTRAP_PATH, 'utf8');
 
   console.log(`[remote] 正在部署 DeepSeek-V4.1-Flash (${cfg.variant}, ctx=${cfg.ctx_size})...`);
+  const askLoadAfterSave = Boolean(cfg.save_to_drive) && String(cfg.load_after_save || 'ask') === 'ask';
+  const remoteCfg = {
+    ...cfg,
+    auto_start_engine: !cfg.save_to_drive || String(cfg.load_after_save || 'ask') === 'yes',
+  };
   const { result } = await executeRemoteBootstrap({
     conn: rt.connectionInfo,
     bootstrapSource,
-    configObj: cfg,
+    configObj: remoteCfg,
     timeoutMs: 3600_000,
   });
 
@@ -149,8 +160,35 @@ async function cmdStart(flags) {
   fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
   if (result.prepared) {
     console.log(`\n本地预拉取/编译完成！模型目录: ${result.model_dir}`);
+    return;
+  }
+
+  console.log(`\nWeb 控制面已上线: ${state.public_url} | Key: ${state.api_key}`);
+  if (askLoadAfterSave && state.public_url && state.api_key) {
+    if (process.stdin.isTTY) {
+      const rl = readline.createInterface({ input, output });
+      try {
+        const ans = (await rl.question('\n模型已下载并保存至 Google Drive，是否现在加载并启动推理引擎？[Y/n]: ')).trim().toLowerCase();
+        if (ans === '' || ans === 'y' || ans === 'yes') {
+          const r = await fetch(`${state.public_url.replace(/\/$/, '')}/api/panel/engine/start`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${state.api_key}` },
+            signal: AbortSignal.timeout(15_000),
+          });
+          console.log('[engine] 已触发加载引擎:', await r.json());
+        } else {
+          console.log(`[engine] 暂不加载引擎。你可以随时打开 ${state.public_url} 点击右上角【启动引擎】。`);
+        }
+      } finally {
+        rl.close();
+      }
+    } else {
+      console.log(`[engine] 模型已保存至 Google Drive，当前处于等待加载状态。可打开 ${state.public_url} 点击【启动引擎】，或使用 --load-after-save=yes 自动加载。`);
+    }
+  } else if (cfg.save_to_drive && String(cfg.load_after_save) === 'no') {
+    console.log(`[engine] 已保存至 Google Drive 且暂不加载。随时可打开 ${state.public_url} 点击【启动引擎】。`);
   } else {
-    console.log(`\n部署完成！API Base: ${state.public_url}/v1 | Key: ${state.api_key}`);
+    console.log(`部署完成！API Base: ${state.public_url}/v1 | Key: ${state.api_key}`);
   }
 }
 

@@ -36,6 +36,8 @@ test('mergeConfig defaults to xolotl-xq-v4-uncensored and locks G4', () => {
   assert.equal(cfg.ctx_size, 1048576);
   assert.equal(cfg.arena_gib, 0);
   assert.equal(cfg.drive_cache_dir, '/content/drive/MyDrive/DeepSeek-V4.1-Flash/cache');
+  assert.equal(cfg.save_to_drive, false);
+  assert.equal(cfg.load_after_save, 'ask');
   assert.equal(cfg.fast_mode, true);
   assert.equal(cfg.prompt_batch, 4096);
   assert.equal(cfg.engram_mode, 'iq4nl-ram');

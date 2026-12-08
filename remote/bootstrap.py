@@ -2902,31 +2902,26 @@ def trigger_supervisor_start(port: int, api_key: str) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def backup_to_drive(cfg: dict[str, Any]) -> int:
+def sync_cache_to_drive(cfg: dict[str, Any]) -> tuple[Path, list[str]]:
     drive_cache = get_drive_cache_dir(cfg)
     if drive_cache is None:
-        err = "Google Drive 未挂载 (/content/drive/MyDrive 不存在)。请先在 Colab 网页或 colab drivemount 完成挂载后重试。"
-        print(f"{RESULT_PREFIX}{json.dumps({'ok': False, 'error': err}, ensure_ascii=False)}", flush=True)
-        return 1
+        raise RuntimeError("Google Drive 未挂载 (/content/drive/MyDrive 不存在)。")
 
     variant = str(cfg.get("variant", "abiray-coder-uncensored-iq2xxs")).strip() or "abiray-coder-uncensored-iq2xxs"
     copied = []
 
-    # 1. Compiled Xolotl binary
     exe = XOLOTL_ROOT / "build-xolotl" / "ds41_generate"
     if exe.exists() and exe.is_file():
         dst_exe = drive_cache / "bin" / "ds41_generate"
         if fast_copy_file(exe, dst_exe, "ds41_generate"):
             copied.append(str(dst_exe))
 
-    # 2. 103 GiB RAM Engram
     shm_engram = Path("/dev/shm/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf")
     if shm_engram.exists() and shm_engram.stat().st_size > 100 * 1024 ** 3:
         dst_eng = drive_cache / "engram" / shm_engram.name
         if fast_copy_file(shm_engram, dst_eng, "103 GiB Engram"):
             copied.append(str(dst_eng))
 
-    # 3. Model shards + DSpark + Tokenizer (skip symlinks!)
     model_dir = MODEL_ROOT / variant
     if model_dir.exists():
         dst_model_dir = drive_cache / variant
@@ -2941,6 +2936,17 @@ def backup_to_drive(cfg: dict[str, Any]) -> int:
                 if tf.is_file():
                     fast_copy_file(tf, dst_model_dir / "tokenizer" / tf.name, f"tokenizer/{tf.name}")
 
+    return drive_cache, copied
+
+
+def backup_to_drive(cfg: dict[str, Any]) -> int:
+    if not is_drive_mounted():
+        err = "Google Drive 未挂载 (/content/drive/MyDrive 不存在)。请先在 Colab 网页或 colab drivemount 完成挂载后重试。"
+        print(f"{RESULT_PREFIX}{json.dumps({'ok': False, 'error': err}, ensure_ascii=False)}", flush=True)
+        return 1
+
+    variant = str(cfg.get("variant", "abiray-coder-uncensored-iq2xxs")).strip() or "abiray-coder-uncensored-iq2xxs"
+    drive_cache, copied = sync_cache_to_drive(cfg)
     res = {
         "ok": True,
         "backup_to_drive": True,
@@ -3018,9 +3024,31 @@ def main() -> int:
         first_shard, mmproj_path, hybrid_offload = stage_variant_weights(cfg)
         build_llama_supervisor_spec(llama_bin, lib_dir, first_shard, mmproj_path, hybrid_offload, cfg, backend_port)
 
-    write_bootstrap_state("engine_loading", "引擎已在后台由控制面拉起加载，可在 Web 面板实时查看进度")
-    start_res = trigger_supervisor_start(port, cfg["api_key"])
-    log(f"Supervisor launched engine asynchronously: {start_res}")
+    saved_to_drive = False
+    if bool(cfg.get("save_to_drive", False)):
+        if is_drive_mounted():
+            write_bootstrap_state("saving_to_drive", "正在将模型与引擎保存至 Google Drive...")
+            drive_cache, copied = sync_cache_to_drive(cfg)
+            saved_to_drive = True
+            log(f"Saved {len(copied)} file(s) to Google Drive: {drive_cache}")
+        else:
+            log("Warning: save_to_drive=True, but /content/drive is not mounted; skipping Drive save.")
+
+    load_after_save = str(cfg.get("load_after_save", "ask")).strip().lower()
+    if "auto_start_engine" in cfg:
+        should_start = bool(cfg.get("auto_start_engine"))
+    else:
+        should_start = (not bool(cfg.get("save_to_drive", False))) or (load_after_save == "yes")
+
+    if should_start:
+        write_bootstrap_state("engine_loading", "引擎已在后台由控制面拉起加载，可在 Web 面板实时查看进度")
+        start_res = trigger_supervisor_start(port, cfg["api_key"])
+        log(f"Supervisor launched engine asynchronously: {start_res}")
+        engine_state = start_res.get("state", "loading")
+    else:
+        write_bootstrap_state("saved_waiting_load", "模型已下载并完成保存，等待你确认是否立即加载引擎（也可点击右上角【启动引擎】）")
+        log("Engine auto-start skipped (waiting for user confirmation after Drive save).")
+        engine_state = "stopped"
 
     res = {
         "ok": True,
@@ -3030,7 +3058,8 @@ def main() -> int:
         "public_url": public_url,
         "api_key": cfg["api_key"],
         "gpu_info": gpu_info,
-        "engine_state": start_res.get("state", "loading"),
+        "engine_state": engine_state,
+        "saved_to_drive": saved_to_drive,
     }
     print(f"{RESULT_PREFIX}{json.dumps(res, ensure_ascii=False)}", flush=True)
     return 0
