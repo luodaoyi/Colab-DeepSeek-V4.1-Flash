@@ -856,16 +856,23 @@ def ensure_engram_dir(cfg: dict[str, Any]) -> Path:
 def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, backend_port: int) -> subprocess.Popen[str]:
     ctx_size = int(cfg.get("ctx_size", 1048576))
     alias = str(cfg.get("model_alias", "DeepSeek-V4.1-Flash")).strip() or "DeepSeek-V4.1-Flash"
-    avail_ram_gib = 170
+    total_ram_gib = 176.0
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
-                avail_ram_gib = max(48, int(int(line.split()[1]) / (1024 * 1024)))
+            if line.startswith("MemTotal:"):
+                total_ram_gib = int(line.split()[1]) / (1024 * 1024)
                 break
     except Exception:
         pass
-    req_arena = int(cfg.get("arena_gib", 48) or 48)
-    arena_gib = max(32, min(req_arena, int(avail_ram_gib * 0.72)))
+    shm_used_gib = 0.0
+    try:
+        if Path("/dev/shm").exists():
+            shm_used_gib = shutil.disk_usage("/dev/shm").used / (1024 ** 3)
+    except Exception:
+        pass
+    req_arena = int(cfg.get("arena_gib", 52) or 52)
+    max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
+    arena_gib = max(32, min(req_arena, max_safe))
 
     v4_dir = model_dir / "v4"
     server_cfg_path = Path("/tmp/xolotl_ds41.json")
@@ -875,6 +882,9 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
         "STRATA_DENSE_REQUANT": "",
         "STRATA_ATTN_F16_GATHER": "1",
         "STRATA_ENGRAM_THREADS": "16",
+        "STRATA_ENGINE_STALL_S": "0",
+        "STRATA_SERVE_STEP_MAX": "768",
+        "STRATA_SERVE_PASS_BIAS": "1",
     }
     if cfg.get("dspark", True):
         dspark_path = model_dir / "V41-MTP-Vision-1017.Q2_K.gguf"
@@ -906,6 +916,7 @@ def start_xolotl_server(cfg: dict[str, Any], model_dir: Path, engram_dir: Path, 
         "gpu": 0,
         "sampling": {"temperature": 1, "top_p": 0.95},
         "reasoning_budget_tokens": 65536,
+        "engine_silence_s": 0,
         "env": env_map,
     }
     server_cfg_path.write_text(json.dumps(xolotl_cfg, indent=2), encoding="utf-8")

@@ -34,7 +34,7 @@ test('mergeConfig defaults to xolotl-xq-v4-uncensored and locks G4', () => {
   assert.equal(cfg.accelerator, 'G4');
   assert.equal(cfg.variant, 'xolotl-xq-v4-uncensored');
   assert.equal(cfg.ctx_size, 1048576);
-  assert.equal(cfg.arena_gib, 48);
+  assert.equal(cfg.arena_gib, 52);
   assert.equal(cfg.engram_mode, 'iq4nl-ram');
   assert.equal(cfg.dspark, true);
   assert.equal(cfg.prepare_only, false);
