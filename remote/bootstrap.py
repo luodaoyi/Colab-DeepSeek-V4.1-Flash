@@ -1239,7 +1239,7 @@ PANEL_HTML = """<!doctype html>
   .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(275px,1fr)); gap:12px; margin-bottom:12px; }
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:12px; margin-bottom:12px; }
   .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; margin-bottom:12px; }
-  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:13px 15px; box-shadow:var(--shadow); }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:13px 15px; box-shadow:var(--shadow); min-width:0; overflow:hidden; }
   .lbl { font-size:12px; color:var(--mut); margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .val-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
   .val { font-size:21px; font-weight:700; line-height:1.2; }
@@ -1260,7 +1260,12 @@ PANEL_HTML = """<!doctype html>
   .tab { background:var(--card2); border:1px solid var(--bd); color:var(--mut); padding:5px 12px; border-radius:7px; font-size:12px; cursor:pointer; }
   .tab.on { background:var(--badge-bg); border-color:var(--badge-bd); color:var(--acc); font-weight:600; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--bd); white-space:nowrap; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--bd); }
+  .scroll th, .scroll td { white-space:nowrap; }
+  .grid3 table { table-layout:fixed; }
+  .grid3 th, .grid3 td { white-space:normal; word-break:break-word; overflow-wrap:anywhere; vertical-align:top; }
+  .grid3 th:first-child, .grid3 td:first-child { width:29%; }
+  .grid3 th:nth-child(2), .grid3 td:nth-child(2) { width:31%; }
   th { color:var(--mut); font-weight:600; font-size:11.5px; background:var(--card); position:sticky; top:0; }
   .scroll { max-height:310px; overflow:auto; }
   pre { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11.5px; line-height:1.45; color:var(--log-tx); max-height:320px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
