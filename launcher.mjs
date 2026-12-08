@@ -68,7 +68,7 @@ export function mergeConfig(exampleCfg, localCfg, flags = {}) {
   if (!merged.variant) merged.variant = 'xolotl-xq-v4-uncensored';
   if (!merged.ctx_size) merged.ctx_size = 1048576;
   if (merged.fast_mode === undefined) merged.fast_mode = true;
-  if (!merged.prompt_batch) merged.prompt_batch = 65536;
+  if (!merged.prompt_batch) merged.prompt_batch = 16384;
   return merged;
 }
 

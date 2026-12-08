@@ -904,7 +904,7 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
     req_arena = int(cfg.get("arena_gib", 52) or 52)
     max_safe = max(32, int(total_ram_gib - shm_used_gib - 18))
     arena_gib = max(32, min(req_arena, max_safe))
-    prompt_batch = int(cfg.get("prompt_batch", 65536) or 65536)
+    prompt_batch = int(cfg.get("prompt_batch", 16384) or 16384)
 
     v4_dir = model_dir / "v4"
     server_cfg_path = Path("/tmp/xolotl_ds41.json")
@@ -917,7 +917,9 @@ def build_xolotl_supervisor_spec(cfg: dict[str, Any], model_dir: Path, engram_di
         "STRATA_ENGINE_STALL_S": "0",
         "STRATA_SERVE_STEP_MAX": "768",
         "STRATA_SERVE_PASS_BIAS": "1",
-        "STRATA_PRESTAGE_GIB": "4.0",
+        "STRATA_SERVE_KEEP_CACHE": "1",
+        "STRATA_SERVE_KEEP_MAX": "131072",
+        "STRATA_PRESTAGE_GIB": "1.5",
         "STRATA_PROMPT_BATCH": str(prompt_batch),
     }
     if cfg.get("dspark", True):
@@ -1542,7 +1544,7 @@ function applySnapshot(d) {
   $("mEngine").textContent = "Xolotl · " + (eng.mode || "fast routing");
   const specMeta = sup.meta || {};
   const fastTag = (x.shadow_info && x.shadow_info !== "--") ? ("v4-fast (" + x.shadow_info + ")") : (specMeta.fast_mode ? "v4-fast" : "V4全精度");
-  const pbVal = specMeta.prompt_batch || 65536;
+  const pbVal = specMeta.prompt_batch || 16384;
   const pbTag = "PB " + (pbVal >= 1024 ? Math.round(pbVal / 1024) + "K" : pbVal);
 
   const badgeMap = {

@@ -4,7 +4,7 @@
   "engram_dir": "/content/drive/MyDrive/DeepSeek-V4.1-Flash/engram",
   "arena_gib": 52,
   "fast_mode": true,
-  "prompt_batch": 65536,
+  "prompt_batch": 16384,
   "dspark": true,
   "prepare_only": false,
   "custom_repo": "",

@@ -36,7 +36,7 @@ test('mergeConfig defaults to xolotl-xq-v4-uncensored and locks G4', () => {
   assert.equal(cfg.ctx_size, 1048576);
   assert.equal(cfg.arena_gib, 52);
   assert.equal(cfg.fast_mode, true);
-  assert.equal(cfg.prompt_batch, 65536);
+  assert.equal(cfg.prompt_batch, 16384);
   assert.equal(cfg.engram_mode, 'iq4nl-ram');
   assert.equal(cfg.dspark, true);
   assert.equal(cfg.prepare_only, false);
@@ -69,6 +69,7 @@ test('bootstrap.py configures Xolotl XQ-V4 uncensored, Abiray uncensored, ISTA C
   assert.match(bootPy, /\/api\/panel\/health/);
   assert.match(bootPy, /\/api\/panel\/engine\/start/);
   assert.match(bootPy, /V41-XQ-1017-v4\.fast\.list/);
+  assert.match(bootPy, /STRATA_SERVE_KEEP_MAX/);
   assert.match(bootPy, /max_output_tokens/);
 });
 
