@@ -1814,8 +1814,10 @@ function applySnapshot(d) {
     const actBtn = (supState === "crashed" || supState === "stopped")
       ? '<button class="btn btn-ok" onclick="engineAction(&quot;start&quot;)">立即拉起引擎</button>'
       : (verdict === "stalled_warning" ? '<button class="btn btn-warn" onclick="engineAction(&quot;restart&quot;)">卡顿重启引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
+    const ior = d.io_rates || {};
+    const ioLiveTxt = " · 盘读 " + (ior.disk_read_mb_s || 0).toFixed(1) + " MB/s · 显存增量 " + ((ior.vram_rate_mb_s || 0) >= 0 ? "+" : "") + (ior.vram_rate_mb_s || 0).toFixed(1) + " MB/s" + (ior.log_age_s != null ? (" · 日志 " + ior.log_age_s + "s 前") : "");
     banner.innerHTML =
-      '<div class="eb-head"><div><strong>' + (titleMap[supState] || supState) + ' · ' + (prog.verdict_text || '') + ' (' + pct + '%)' + pidTxt + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + '</div></div>' + actBtn + '</div>' +
+      '<div class="eb-head"><div><strong>' + (titleMap[supState] || supState) + ' · ' + (prog.verdict_text || '') + ' (' + pct + '%)' + pidTxt + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + ioLiveTxt + '</div></div>' + actBtn + '</div>' +
       '<div class="prog-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
       (stagesHtml ? '<div class="stage-grid">' + stagesHtml + '</div>' : '');
   } else {
@@ -1879,7 +1881,9 @@ function applySnapshot(d) {
     $("ramPct").textContent = rp + "%";
     $("ramBar").style.width = rp + "%";
     $("cpuTag").textContent = "CPU " + (hw.cpu ?? d.host.cpu_pct) + "% · " + d.host.cores + "核";
-    const ioTxt = "NVMe 读 " + (hw.disk_read_mb || 0).toFixed(1) + " / 写 " + (hw.disk_write_mb || 0).toFixed(1) + " MB/s";
+    const dr = (hw.disk_read_mb != null && hw.disk_read_mb > 0) ? hw.disk_read_mb : (d.io_rates?.disk_read_mb_s || 0);
+    const dw = (hw.disk_write_mb != null && hw.disk_write_mb > 0) ? hw.disk_write_mb : (d.io_rates?.disk_write_mb_s || 0);
+    const ioTxt = "NVMe 读 " + dr.toFixed(1) + " / 写 " + dw.toFixed(1) + " MB/s";
     $("hostSub").textContent = "/dev/shm " + d.host.shm_used_gib + "/" + d.host.shm_total_gib + " GiB · " + ioTxt + " · 盘剩 " + d.host.disk_free_gib + " GiB";
   }
 
@@ -2336,9 +2340,14 @@ class EngineSupervisor:
                     elif detail:
                         self.loading_detail = detail
 
-    def build_progress(self, log_lines, gpu, host, boot):
+    def build_progress(self, log_lines, gpu, host, boot, io_rates=None):
         st_snap = self.status_dict()
         state = st_snap["state"]
+        io_r = io_rates or {}
+        dr = float(io_r.get("disk_read_mb_s") or 0.0)
+        vr = float(io_r.get("vram_rate_mb_s") or 0.0)
+        log_age = io_r.get("log_age_s")
+        rate_str = f" · 盘读 {dr:.0f} MB/s" + (f" · 显存 {vr:+.0f} MB/s" if abs(vr) >= 1 else "") + (f" · 日志 {log_age}s 前" if log_age is not None else "")
         text = "\n".join(log_lines or [])
         spec_ready = SUPERVISOR_SPEC_FILE.exists()
         has_init = any(k in text for k in ("shadow:", "kv:", "ds41_dense:", "ds41: stage"))
@@ -2379,7 +2388,7 @@ class EngineSupervisor:
         if has_dspark or has_vram_done or state == "running":
             stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "done", "pct": 100, "detail": "2.91 GB 已上卡"})
         elif has_loaded:
-            stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "active", "pct": 60, "detail": "正在载入 Q2_K sidecar"})
+            stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "active", "pct": 60, "detail": f"载入 sidecar{rate_str}"})
         else:
             stages.append({"id": "dspark", "label": "4. DSpark 投机模型", "status": "pending", "pct": 0, "detail": "等待主干加载"})
         # 5. vram
@@ -2387,10 +2396,10 @@ class EngineSupervisor:
             stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "done", "pct": 100, "detail": f"{vram_mib/1024:.1f} GiB 专家已就位"})
         elif has_dspark:
             vpct = int(min(95, max(15, (vram_mib / 96200.0) * 100))) if vram_mib > 0 else 20
-            vdet = f"显存已满 ({vram_mib/1024:.1f} GiB)，收尾注册中" if vram_mib >= 94000 else f"填充显存中 ({vram_mib/1024:.1f} GiB)"
+            vdet = f"显存已满 ({vram_mib/1024:.1f} GiB)，收尾中{rate_str}" if vram_mib >= 94000 else f"填充显存 ({vram_mib/1024:.1f} GiB){rate_str}"
             stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "active", "pct": vpct, "detail": vdet})
         else:
-            stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "pending", "pct": 0, "detail": "等待 Arena 完成"})
+            stages.append({"id": "vram", "label": "5. VRAM 专家回填", "status": "pending", "pct": 0, "detail": "等待 DSpark 完成"})
         # 6. ready
         if state == "running":
             stages.append({"id": "ready", "label": "6. 会话池与 API", "status": "done", "pct": 100, "detail": "/v1/models 200 就绪"})
@@ -2454,6 +2463,43 @@ class EngineSupervisor:
 
 
 SUPERVISOR = EngineSupervisor()
+_IO_STATE = {"ts": 0.0, "r_sec": 0, "w_sec": 0, "vram_mib": None, "r_mb_s": 0.0, "w_mb_s": 0.0, "vram_mb_s": 0.0}
+_IO_LOCK = threading.Lock()
+
+
+def read_sys_io_rates(gpu):
+    now = time.time()
+    r_sec, w_sec = 0, 0
+    try:
+        for ln in Path("/proc/diskstats").read_text(encoding="utf-8").splitlines():
+            p = ln.split()
+            if len(p) >= 14 and not p[2].startswith(("loop", "ram", "dm-")):
+                if re.match(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+)$", p[2]):
+                    r_sec += int(p[5])
+                    w_sec += int(p[9])
+    except Exception:
+        pass
+    cur_vram = float(gpu.get("mem_used_mib")) if (gpu and gpu.get("mem_used_mib") is not None) else None
+    with _IO_LOCK:
+        dt = now - _IO_STATE["ts"]
+        if _IO_STATE["ts"] > 0 and dt >= 0.4:
+            _IO_STATE["r_mb_s"] = round(max(0, r_sec - _IO_STATE["r_sec"]) * 512 / (1024 * 1024 * dt), 1)
+            _IO_STATE["w_mb_s"] = round(max(0, w_sec - _IO_STATE["w_sec"]) * 512 / (1024 * 1024 * dt), 1)
+            if cur_vram is not None and _IO_STATE["vram_mib"] is not None:
+                _IO_STATE["vram_mb_s"] = round((cur_vram - _IO_STATE["vram_mib"]) * 1.048576 / dt, 1)
+        if _IO_STATE["ts"] == 0.0 or dt >= 0.4:
+            _IO_STATE["ts"] = now
+            _IO_STATE["r_sec"] = r_sec
+            _IO_STATE["w_sec"] = w_sec
+            _IO_STATE["vram_mib"] = cur_vram
+        r_mb, w_mb, v_mb = _IO_STATE["r_mb_s"], _IO_STATE["w_mb_s"], _IO_STATE["vram_mb_s"]
+    log_age = None
+    if SERVER_LOG.exists():
+        try:
+            log_age = int(max(0, now - SERVER_LOG.stat().st_mtime))
+        except Exception:
+            pass
+    return {"disk_read_mb_s": r_mb, "disk_write_mb_s": w_mb, "vram_rate_mb_s": v_mb, "log_age_s": log_age}
 
 
 def collect_snapshot():
@@ -2465,10 +2511,11 @@ def collect_snapshot():
             lines = []
     gpu = read_gpu_info()
     host = read_host_info()
+    io_rates = read_sys_io_rates(gpu)
     xolotl = parse_xolotl_log(lines)
     sup = SUPERVISOR.status_dict()
     boot = read_bootstrap_state()
-    sup["progress"] = SUPERVISOR.build_progress(lines, gpu, host, boot)
+    sup["progress"] = SUPERVISOR.build_progress(lines, gpu, host, boot, io_rates=io_rates)
     native = fetch_backend_json("/metrics") or {} if sup["state"] == "running" else {}
     status = fetch_backend_json("/v1/status") or {} if sup["state"] == "running" else {}
     since_ts = (native.get("totals") or {}).get("since")
@@ -2492,6 +2539,7 @@ def collect_snapshot():
         "engine_uptime_sec": engine_uptime,
         "supervisor": sup,
         "bootstrap": boot,
+        "io_rates": io_rates,
         "gpu": gpu,
         "host": host,
         "xolotl": xolotl,
