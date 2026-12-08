@@ -1362,7 +1362,29 @@ PANEL_HTML = """<!doctype html>
   .kpi-cell .k { font-size:11.5px; color:var(--mut); margin-bottom:4px; }
   .kpi-cell .v { font-size:17px; font-weight:700; }
   .kpi-cell .d { font-size:11px; color:var(--mut); margin-top:2px; }
-  .active-bar { background:var(--active-bg); border:1px solid var(--active-bd); border-radius:10px; padding:10px 14px; margin-bottom:12px; font-size:13px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .live-float { position:fixed; right:18px; bottom:18px; z-index:900; width:390px; max-width:calc(100vw - 28px); background:var(--card); border:1px solid var(--bd); border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,.22); overflow:hidden; transition:border-color .2s, box-shadow .2s; }
+  .live-float.busy { border-color:var(--active-bd); box-shadow:0 10px 32px rgba(56,189,248,.18); }
+  .live-float.collapsed { width:auto; min-width:230px; }
+  .live-float.collapsed .lf-body { display:none; }
+  .lf-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; background:var(--card2); border-bottom:1px solid var(--bd); cursor:pointer; user-select:none; font-size:12.5px; font-weight:600; }
+  .live-float.collapsed .lf-head { border-bottom:none; }
+  .lf-head-l { display:flex; align-items:center; gap:7px; min-width:0; }
+  .lf-dot { width:8px; height:8px; border-radius:50%; background:var(--mut); flex-shrink:0; }
+  .live-float.busy .lf-dot { background:var(--ok); box-shadow:0 0 0 3px rgba(34,197,94,.22); }
+  .lf-head-r { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .lf-btn { background:transparent; border:1px solid var(--bd); color:var(--mut); border-radius:6px; padding:2px 7px; font-size:11px; cursor:pointer; }
+  .lf-btn:hover { color:var(--tx); border-color:var(--acc); }
+  .lf-body { padding:10px 12px; font-size:12px; }
+  .lf-cur { padding:8px 10px; border-radius:8px; background:var(--active-bg); border:1px solid var(--active-bd); margin-bottom:8px; }
+  .lf-cur.idle { background:var(--card2); border-color:var(--bd); color:var(--mut); }
+  .lf-cur-top { display:flex; align-items:center; justify-content:space-between; gap:6px; font-weight:600; margin-bottom:5px; }
+  .lf-pills { display:flex; flex-wrap:wrap; gap:5px; }
+  .lf-preview { margin-top:6px; font-size:11px; color:var(--mut); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .lf-hist-hdr { font-size:11px; color:var(--mut); margin-bottom:5px; display:flex; justify-content:space-between; }
+  .lf-hist { max-height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
+  .lf-item { padding:6px 8px; border-radius:7px; background:var(--card2); border:1px solid var(--bd); font-size:11.5px; line-height:1.4; }
+  .lf-item-top { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:2px; }
+  .lf-item-meta { color:var(--mut); font-size:11px; display:flex; flex-wrap:wrap; gap:6px; }
   .pill-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
   .pill { font-size:11.5px; padding:3px 8px; border-radius:6px; background:var(--card2); border:1px solid var(--bd); color:var(--tx); }
   .tabs { display:flex; align-items:center; gap:6px; margin-bottom:10px; flex-wrap:wrap; }
@@ -1447,7 +1469,6 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div id="engineBanner" class="engine-banner hide"></div>
-  <div id="activeBar" class="active-bar hide"></div>
 
   <div class="grid4">
     <div class="card">
@@ -1541,11 +1562,65 @@ PANEL_HTML = """<!doctype html>
     </div>
     <pre id="logBox"></pre>
   </div>
+
+  <div id="liveFloat" class="live-float">
+    <div class="lf-head" onclick="toggleLiveTips()">
+      <div class="lf-head-l">
+        <span class="lf-dot"></span>
+        <span id="lfHeadTitle">实时 Tips · 空闲</span>
+      </div>
+      <div class="lf-head-r">
+        <span id="lfCount" class="pill">0</span>
+        <button class="lf-btn" onclick="clearLiveTips(event)">清空</button>
+        <button id="lfToggleBtn" class="lf-btn">收起</button>
+      </div>
+    </div>
+    <div class="lf-body">
+      <div id="lfCur" class="lf-cur idle">等待新的推理任务...</div>
+      <div class="lf-hist-hdr"><span>最近推理历史</span><span id="lfHistHint">自动记录</span></div>
+      <div id="lfHist" class="lf-hist"><div class="sub" style="margin:0;">暂无推理历史</div></div>
+    </div>
+  </div>
 </div>
 
 <script>
 let paused = false, es = null, intervalMs = 1500, activeTab = "log", lastData = null;
+let tipHistory = [], liveSession = null;
+const dismissedReqIds = new Set();
 const $ = (id) => document.getElementById(id);
+
+function escHtml(s) {
+  const q = String.fromCharCode(34);
+  return String(s ?? "").replace(/[&<>"]/g, (c) => (c === q ? "&quot;" : ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c] || c)));
+}
+
+function setTipsCollapsed(collapsed) {
+  const el = $("liveFloat"), btn = $("lfToggleBtn");
+  if (!el) return;
+  el.classList.toggle("collapsed", !!collapsed);
+  if (btn) btn.textContent = collapsed ? "展开" : "收起";
+  try { localStorage.setItem("ds41_tips_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+}
+
+function toggleLiveTips() {
+  const el = $("liveFloat");
+  if (!el) return;
+  setTipsCollapsed(!el.classList.contains("collapsed"));
+}
+
+function clearLiveTips(ev) {
+  if (ev) ev.stopPropagation();
+  tipHistory = [];
+  const reqs = lastData?.native?.requests || [];
+  reqs.forEach((r) => { if (r && r.id) dismissedReqIds.add(String(r.id)); });
+  renderLiveTips(lastData || {});
+}
+
+(function initTipsCollapse() {
+  try {
+    if (localStorage.getItem("ds41_tips_collapsed") === "1") setTipsCollapsed(true);
+  } catch (_) {}
+})();
 const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 function applyTheme(mode) {
@@ -1776,6 +1851,88 @@ async function refresh() {
   applySnapshot(await r.json());
 }
 
+function renderLiveTips(d) {
+  const box = $("liveFloat"), headTitle = $("lfHeadTitle"), cntEl = $("lfCount"), curEl = $("lfCur"), histEl = $("lfHist");
+  if (!box || !curEl || !histEl) return;
+  const nat = d?.native || {};
+  const live = nat.live || {};
+  const sup = d?.supervisor || {};
+  const isRunning = (sup.state || (Object.keys(nat).length ? "running" : "preparing")) === "running";
+  const isBusy = isRunning && live.state && live.state !== "idle" && live.state !== "unloaded";
+
+  const reqs = Array.isArray(nat.requests) ? nat.requests : [];
+  for (let i = reqs.length - 1; i >= 0; i -= 1) {
+    const r = reqs[i];
+    if (!r || !r.id || dismissedReqIds.has(String(r.id))) continue;
+    const id = String(r.id);
+    const item = {
+      id,
+      time: fmtTime(r.time),
+      finish: r.finish || "stop",
+      prompt: Number(r.prompt_tokens || 0),
+      reused: Number(r.reused || 0),
+      output: Number(r.output_tokens || 0),
+      tps: Number(r.decode_tok_s || 0),
+      dur: Number(r.duration_s || 0),
+      ttft: r.first_engine_token_s != null ? Number(r.first_engine_token_s) : null,
+    };
+    const idx = tipHistory.findIndex((h) => h.id === id);
+    if (idx >= 0) tipHistory[idx] = item;
+    else tipHistory.unshift(item);
+  }
+  if (tipHistory.length > 30) tipHistory.length = 30;
+
+  box.classList.toggle("busy", !!isBusy);
+  if (cntEl) cntEl.textContent = String(tipHistory.length);
+
+  if (isBusy) {
+    const pr = Number(live.prompt_read || 0), pt = Number(live.prompt_total || live.prompt_tokens || 0);
+    const gen = Number(live.generated || 0), mx = Number(live.max_tokens || 0);
+    const isReading = live.state === "reading";
+    const taskPct = isReading ? (pt > 0 ? Math.min(100, Math.round((pr / pt) * 100)) : 0) : (mx > 0 ? Math.min(100, Math.round((gen / mx) * 100)) : 0);
+    const tps = Number(live.tok_s || 0).toFixed(1);
+    const elap = Number(live.elapsed_s || 0).toFixed(1);
+    const phaseTxt = escHtml(live.phase || live.state || "generating");
+    liveSession = { pt, gen, tps, elap };
+    if (headTitle) headTitle.textContent = "生成中 · " + tps + " tok/s · " + gen + " tok";
+    curEl.className = "lf-cur";
+    const snippet = String(live.output || live.thinking || "").trim().replace(/\\s+/g, " ");
+    curEl.innerHTML =
+      '<div class="lf-cur-top"><span>' + phaseTxt + ' (' + taskPct + '%)</span><span class="ok">' + tps + ' tok/s</span></div>' +
+      '<div class="lf-pills">' +
+        '<span class="pill">Prompt ' + (isReading ? (pr + "/" + pt) : pt) + '</span>' +
+        '<span class="pill">输出 ' + gen + (mx > 0 ? ("/" + mx) : "") + '</span>' +
+        '<span class="pill">' + elap + 's</span>' +
+      '</div>' +
+      '<div class="prog-track" style="margin-top:6px;"><div class="prog-fill" style="width:' + taskPct + '%"></div></div>' +
+      (snippet ? ('<div class="lf-preview">' + escHtml(snippet.slice(-90)) + '</div>') : "");
+  } else {
+    liveSession = null;
+    const latest = tipHistory[0];
+    if (headTitle) {
+      headTitle.textContent = latest ? ("空闲 · 最近 " + latest.tps.toFixed(1) + " tok/s") : "实时 Tips · 空闲";
+    }
+    curEl.className = "lf-cur idle";
+    curEl.textContent = latest
+      ? ("上一条已完成: " + latest.output + " tok · " + latest.tps.toFixed(1) + " tok/s · " + latest.dur.toFixed(1) + "s")
+      : "当前空闲，等待新的推理任务...";
+  }
+
+  if (!tipHistory.length) {
+    histEl.innerHTML = '<div class="sub" style="margin:0;">暂无推理历史</div>';
+  } else {
+    histEl.innerHTML = tipHistory.map((h) => {
+      const fCls = h.finish === "error" ? "err" : (h.finish === "length" ? "warn" : "ok");
+      const reuseTxt = h.reused > 0 ? (" (复用 " + h.reused + ")") : "";
+      const ttftTxt = h.ttft != null ? (" · 首字 " + h.ttft.toFixed(2) + "s") : "";
+      return '<div class="lf-item">' +
+        '<div class="lf-item-top"><span><strong>' + escHtml(h.id.slice(0, 8)) + '</strong> · ' + escHtml(h.time) + '</span><span class="' + fCls + '">' + escHtml(h.finish) + ' · ' + h.tps.toFixed(1) + ' tok/s</span></div>' +
+        '<div class="lf-item-meta"><span>P:' + h.prompt + reuseTxt + '</span><span>O:' + h.output + '</span><span>' + h.dur.toFixed(1) + 's' + ttftTxt + '</span></div>' +
+      '</div>';
+    }).join("");
+  }
+}
+
 function applySnapshot(d) {
   lastData = d;
   const x = d.xolotl || {};
@@ -1859,22 +2016,7 @@ function applySnapshot(d) {
     banner.classList.add("hide");
   }
 
-  if (isBusy) {
-    const pr = Number(live.prompt_read || 0), pt = Number(live.prompt_total || live.prompt_tokens || 0);
-    const gen = Number(live.generated || 0), mx = Number(live.max_tokens || 0);
-    const isReading = live.state === "reading";
-    const taskPct = isReading ? (pt > 0 ? Math.min(100, Math.round((pr / pt) * 100)) : 0) : (mx > 0 ? Math.min(100, Math.round((gen / mx) * 100)) : 0);
-    $("activeBar").classList.remove("hide");
-    $("activeBar").innerHTML = "<strong>实时生成中:</strong> " +
-      '<span class="pill">阶段: ' + (live.phase || live.state) + ' (' + taskPct + '%)</span>' +
-      '<span class="pill">Prompt: ' + pr + '/' + pt + '</span>' +
-      '<span class="pill">已生成: ' + gen + '/' + mx + ' tok</span>' +
-      '<span class="pill">实时速度: ' + (live.tok_s || 0).toFixed(1) + ' tok/s</span>' +
-      '<span class="pill">已耗时: ' + (live.elapsed_s || 0).toFixed(1) + 's</span>' +
-      '<div class="prog-track" style="margin-top:4px;"><div class="prog-fill" style="width:' + taskPct + '%"></div></div>';
-  } else {
-    $("activeBar").classList.add("hide");
-  }
+  renderLiveTips(d);
 
   if (d.gpu) {
     const pct = ((d.gpu.mem_used_mib / d.gpu.mem_total_mib) * 100).toFixed(1);
