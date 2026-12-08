@@ -71,3 +71,11 @@ test('bootstrap.py configures Xolotl XQ-V4 uncensored, Abiray uncensored, ISTA C
   assert.match(bootPy, /V41-XQ-1017-v4\.fast\.list/);
   assert.match(bootPy, /max_output_tokens/);
 });
+
+test('PANEL_HTML embedded JavaScript parses cleanly', () => {
+  const bootPy = fs.readFileSync(path.join(ROOT, 'remote', 'bootstrap.py'), 'utf8');
+  const m = bootPy.match(/PANEL_HTML = """[\s\S]*?<script>([\s\S]*?)<\/script>/);
+  assert.ok(m, 'PANEL_HTML <script> block should exist');
+  const js = m[1].replace(/\\\\n/g, '\\n').replace(/\\'/g, "'").replace(/\\"/g, '"');
+  assert.doesNotThrow(() => new Function(js));
+});

@@ -1577,7 +1577,7 @@ function applySnapshot(d) {
         : (sup.loading_detail || boot.detail || "等待引擎就绪...");
     const titleMap = { preparing: "正在部署/下载依赖", loading: "引擎正在加载模型与 Arena", restarting: "引擎正在重启", crashed: "引擎异常退出 (Web 控制面仍在线)", stopped: "引擎已手动停止" };
     banner.innerHTML = '<div><strong>' + (titleMap[supState] || supState) + elapsedTxt + '</strong><div class="sub" style="margin-top:3px;">' + detailTxt + '</div></div>' +
-      (supState === "crashed" || supState === "stopped" ? '<button class="btn btn-ok" onclick="engineAction(\'start\')">立即拉起引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
+      (supState === "crashed" || supState === "stopped" ? '<button class="btn btn-ok" onclick="engineAction(&quot;start&quot;)">立即拉起引擎</button>' : '<span class="pill">控制面在线 · 实时监控中</span>');
   } else {
     banner.classList.add("hide");
   }
@@ -1916,8 +1916,24 @@ class EngineSupervisor:
         self.meta = {}
         self.health_path = "/v1/models"
         self.kill_patterns = ["ds41_generate", "serve_ds41.py"]
+        self._fail_streak = 0
+        self._adopt_existing_locked()
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
+
+    def _adopt_existing_locked(self):
+        if SUPERVISOR_SPEC_FILE.exists():
+            try:
+                spec = json.loads(SUPERVISOR_SPEC_FILE.read_text(encoding="utf-8"))
+                self.meta = spec.get("meta") or {}
+                self.health_path = spec.get("health_path") or "/v1/models"
+                self.kill_patterns = spec.get("kill_patterns") or ["ds41_generate", "serve_ds41.py"]
+            except Exception:
+                pass
+        if self._probe_health(self.health_path):
+            self.state = "running"
+            self.ready_at = time.time()
+            self.loading_detail = ""
 
     def _kill_patterns_locked(self):
         for pat in self.kill_patterns:
@@ -2034,20 +2050,36 @@ class EngineSupervisor:
             time.sleep(1.5)
             with self.lock:
                 if self.proc is None:
-                    if SUPERVISOR_SPEC_FILE.exists() and self.state == "preparing":
-                        self.loading_detail = "准备完成，等待拉起引擎..."
-                    continue
-                rc = self.proc.poll()
-                if rc is not None:
-                    if self.state not in ("stopped", "restarting"):
-                        self.state = "crashed"
-                        self.crashed_at = time.time()
-                        self.last_exit_code = rc
-                        self.last_error = self._extract_loading_detail() or f"Process exited with code {rc}"
-                    continue
-                cur_state = self.state
-                hp = self.health_path
+                    if self.state == "running":
+                        hp = self.health_path
+                    else:
+                        if SUPERVISOR_SPEC_FILE.exists() and self.state == "preparing":
+                            self.loading_detail = "准备完成，等待拉起引擎..."
+                        continue
+                else:
+                    rc = self.proc.poll()
+                    if rc is not None:
+                        if self.state not in ("stopped", "restarting"):
+                            self.state = "crashed"
+                            self.crashed_at = time.time()
+                            self.last_exit_code = rc
+                            self.last_error = self._extract_loading_detail() or f"Process exited with code {rc}"
+                        continue
+                    cur_state = self.state
+                    hp = self.health_path
             healthy = self._probe_health(hp)
+            if self.proc is None:
+                with self.lock:
+                    if self.proc is None and self.state == "running":
+                        if healthy:
+                            self._fail_streak = 0
+                        else:
+                            self._fail_streak += 1
+                            if self._fail_streak >= 3:
+                                self.state = "crashed"
+                                self.crashed_at = time.time()
+                                self.last_error = self._extract_loading_detail() or "Adopted engine became unreachable"
+                continue
             detail = self._extract_loading_detail() if cur_state in ("loading", "restarting") else ""
             with self.lock:
                 if self.proc is not None and self.proc.poll() is None:
